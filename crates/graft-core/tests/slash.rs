@@ -655,6 +655,18 @@ fn merged_worktrees(tmp: &Path, git: &Git, main: &Path, names: &[&str]) -> Vec<P
     folders
 }
 
+/// Ignore `pattern` in every worktree of the repository at `main`.
+fn ignore(main: &Path, pattern: &str) {
+    let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let info = Path::new(&sh(main, &common)).join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    let file = info.join("exclude");
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    text.push_str(pattern);
+    text.push('\n');
+    std::fs::write(file, text).unwrap();
+}
+
 /// A commit in `dir` with HEAD's tree on top of `parent`: merging it
 /// changes no file.
 fn empty_commit(dir: &Path, parent: &str) -> String {
@@ -858,10 +870,31 @@ fn worktrees_holding_another_repository_are_kept() {
     commit(&with_lib.join("lib"), "local.txt", "only here\n");
     sh(with_lib, &["commit", "-q", "-am", "lib moved"]);
     std::fs::write(with_lib.join("a.txt"), "edited\n").unwrap();
+    // Ones git's status doesn't show: a repository in an ignored folder
+    // (in a clean and a changed worktree), and one added as a folder.
+    ignore(&main, "tmp/");
+    // And a submodule switched off: its history stays in the git dir.
+    let more = ["ignored-clone", "dirty-ignored", "embedded", "parked-lib"];
+    let folders = merged_worktrees(tmp.path(), &git, &main, &more);
+    let [ignored_clone, dirty_ignored, embedded, parked] = &folders[..] else {
+        unreachable!()
+    };
+    sh(parked, &[&add[..], &[url, "lib"]].concat());
+    sh(parked, &["commit", "-q", "-m", "lib"]);
+    sh(parked, &["submodule", "deinit", "-q", "-f", "lib"]);
+    for folder in [ignored_clone, dirty_ignored] {
+        let inner = common::init(&folder.join("tmp").join("other"));
+        commit(&inner, "fix.txt", "only here\n");
+    }
+    std::fs::write(dirty_ignored.join("a.txt"), "edited\n").unwrap();
+    let inner = common::init(&embedded.join("vendor"));
+    commit(&inner, "v.txt", "only here\n");
+    sh(embedded, &["add", "vendor"]);
+    sh(embedded, &["commit", "-q", "-m", "vendor"]);
 
     let snap = snapshot::load(&git).unwrap();
     let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
-    for name in names {
+    for name in names.iter().chain(&more) {
         assert!(
             plan.kept
                 .iter()
@@ -911,9 +944,7 @@ fn a_worktree_with_another_inside_is_kept() {
     let tmp = tempfile::tempdir().unwrap();
     let main = common::init(&tmp.path().join("app"));
     commit(&main, "a.txt", "a\n");
-    let exclude = Path::new(&sh(&main, &["rev-parse", "--git-common-dir"])).join("info");
-    std::fs::create_dir_all(&exclude).unwrap();
-    std::fs::write(main.join(exclude.join("exclude")), ".claude/\n").unwrap();
+    ignore(&main, ".claude/");
     let git = common::git(&main);
     let names = ["outer-clean", "outer-dirty", "outer-later"];
     let folders = merged_worktrees(tmp.path(), &git, &main, &names);
@@ -1024,6 +1055,8 @@ fn a_merge_restarted_with_other_stashed_changes_keeps_the_worktree() {
     let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
     let chosen = candidate(&plan, "stashing");
     assert_eq!(chosen.reason, Reason::Unsaved);
+    let what = &chosen.unsaved.as_ref().unwrap().what;
+    assert_eq!(what, "an unfinished merge and changes it put aside");
     sh(folder, &["merge", "--abort"]);
     std::fs::write(folder.join("a.txt"), "second try, longer\n").unwrap();
     sh(folder, &merge);
@@ -1033,4 +1066,43 @@ fn a_merge_restarted_with_other_stashed_changes_keeps_the_worktree() {
     sh(folder, &["merge", "--abort"]);
     let text = std::fs::read_to_string(folder.join("a.txt")).unwrap();
     assert_eq!(text.replace('\r', ""), "second try, longer\n");
+}
+
+/// A repository cloned into an ignored folder after the scan leaves git's
+/// status alone, but `git worktree remove` would delete it, even in a
+/// clean worktree: the worktree is kept.
+#[test]
+fn a_repository_cloned_after_the_scan_keeps_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    ignore(&main, "tmp/");
+    let git = common::git(&main);
+    let names = ["clean-late", "dirty-late"];
+    let folders = merged_worktrees(tmp.path(), &git, &main, &names);
+    std::fs::write(folders[1].join("a.txt"), "edited\n").unwrap();
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let chosen: Vec<_> = names.map(|name| candidate(&plan, name)).into();
+    assert_eq!(chosen[0].reason, Reason::Merged);
+    assert_eq!(chosen[1].reason, Reason::Unsaved);
+    for folder in &folders {
+        let inner = common::init(&folder.join("tmp").join("other"));
+        commit(&inner, "fix.txt", "only here\n");
+    }
+
+    let outcome = slash::execute(&git, &chosen, &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 2, "{:?}", outcome.errors);
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .all(|e| e.contains("holds another git repository")),
+        "{:?}",
+        outcome.errors
+    );
+    for folder in &folders {
+        assert!(folder.join("tmp/other/fix.txt").exists());
+    }
 }

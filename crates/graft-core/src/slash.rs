@@ -71,9 +71,6 @@ pub struct Unsaved {
     state: String,
     /// The branch the worktree was on (or rebasing) in that state.
     branch: Option<String>,
-    /// Whether the worktree holds another repository (a submodule or a
-    /// clone): Slash keeps such worktrees.
-    holds_repository: bool,
     /// Whether the branch was never pushed: its commits exist only here
     /// (Recently slashed can bring the branch back).
     pub never_pushed: bool,
@@ -279,7 +276,18 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
                 out.kept.push(keep("another worktree is inside its folder"));
                 continue;
             }
-            Some(wt) => Some(wt),
+            Some(wt) => match holds_repository(&git.at(&wt.path)) {
+                Ok(false) => Some(wt),
+                Ok(true) => {
+                    out.kept.push(keep(HOLDS_REPOSITORY));
+                    continue;
+                }
+                Err(_) => {
+                    out.kept
+                        .push(keep("the status of its worktree could not be read"));
+                    continue;
+                }
+            },
             None => None,
         };
         // What the dialog says it loses and what Slash checks again before
@@ -291,12 +299,6 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
                 Ok(unsaved) if unsaved.branch.as_deref() != Some(name) => {
                     out.kept
                         .push(keep("its worktree changed during the scan (scan again)"));
-                    continue;
-                }
-                Ok(unsaved) if unsaved.holds_repository => {
-                    out.kept.push(keep(
-                        "its worktree holds another git repository (a submodule or a clone)",
-                    ));
                     continue;
                 }
                 Ok(unsaved) => Some(unsaved).filter(|u| !u.what.is_empty()),
@@ -422,12 +424,19 @@ pub fn execute(
                     "another worktree is inside its folder, so it was kept with its branch."
                 ))
             }
+            // git removes a clean worktree with a repository in an ignored
+            // folder, and any worktree with `--force`.
+            _ if path.exists() && !holds_repository(&git.at(path)).is_ok_and(|holds| !holds) => {
+                Err(anyhow!(
+                    "it holds another git repository now (a submodule or a clone), \
+                     so it was kept with its branch."
+                ))
+            }
             // Uncommitted work goes only as the user saw it: anything
             // changed since (an agent still working there) keeps it.
             _ => match &c.unsaved {
                 Some(unsaved)
-                    if !unsaved_state(git, path)
-                        .is_ok_and(|now| now.state == unsaved.state && !now.holds_repository) =>
+                    if !unsaved_state(git, path).is_ok_and(|now| now.state == unsaved.state) =>
                 {
                     Err(anyhow!(
                         "it changed since the scan, so it was kept with its branch. \
@@ -513,8 +522,8 @@ pub fn execute(
 }
 
 /// What removing a worktree with `changed` files and `op` in progress
-/// would lose, for the dialog.
-fn unsaved_what(changed: usize, op: Option<&InProgress>) -> String {
+/// (which `stashed` changes) would lose, for the dialog.
+fn unsaved_what(changed: usize, op: Option<&InProgress>, stashed: bool) -> String {
     let changes = match changed {
         0 => None,
         1 => Some("1 file with uncommitted changes".to_owned()),
@@ -529,11 +538,12 @@ fn unsaved_what(changed: usize, op: Option<&InProgress>) -> String {
         };
         format!("an unfinished {what}")
     });
-    match (unfinished, changes) {
-        (Some(op), Some(changes)) => format!("{op} and {changes}"),
-        (Some(op), None) => op,
-        (None, Some(changes)) => changes,
-        (None, None) => String::new(),
+    let aside = (unfinished.is_some() && stashed).then(|| "changes it put aside".to_owned());
+    let parts: Vec<String> = [unfinished, aside, changes].into_iter().flatten().collect();
+    match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -586,16 +596,9 @@ fn unsaved_state(git: &Git, path: &Path) -> Result<Unsaved> {
             state.push_str(&String::from_utf8_lossy(record));
         }
     }
-    // A submodule keeps its own history in this worktree's git dir; a
-    // repository cloned into the folder has its own. Removing the worktree
-    // would take either, with commits that may be nowhere else.
-    let mut holds_repository = dir.is_some_and(|d| d.join("modules").exists());
     for entry in &status.entries {
         let file = at.cwd().join(&entry.path);
         let meta = present(std::fs::symlink_metadata(&file), &file)?;
-        if meta.as_ref().is_some_and(|m| m.is_dir()) && file.join(".git").exists() {
-            holds_repository = true;
-        }
         let seen = match &meta {
             Some(m) => {
                 let link = if m.is_symlink() {
@@ -617,13 +620,59 @@ fn unsaved_state(git: &Git, path: &Path) -> Result<Unsaved> {
         };
         state.push_str(&format!("\n{} {seen:?}", entry.path));
     }
+    // Changes a merge or rebase put aside (`--autostash`) live in the git
+    // dir until it ends: removing the worktree loses them too.
+    let stashed = op.is_some()
+        && dir.as_ref().is_some_and(|d| {
+            [
+                "MERGE_AUTOSTASH",
+                "rebase-merge/autostash",
+                "rebase-apply/autostash",
+            ]
+            .iter()
+            .any(|f| d.join(f).exists())
+        });
     Ok(Unsaved {
-        what: unsaved_what(status.entries.len(), op.as_ref()),
+        what: unsaved_what(status.entries.len(), op.as_ref(), stashed),
         state,
         branch,
-        holds_repository,
         never_pushed: false,
     })
+}
+
+/// Whether the worktree `at` holds another git repository, whose commits
+/// may be nowhere else: removing the worktree would take it along. That is
+/// a submodule (its history lives in the worktree's git dir), a repository
+/// added as a folder (`git add` of one with its own `.git`), or one cloned
+/// into a new or ignored folder (which git's status may not show).
+fn holds_repository(at: &Git) -> Result<bool> {
+    if repo::git_dir(at.cwd()).is_some_and(|d| d.join("modules").exists()) {
+        return Ok(true);
+    }
+    // A new or ignored folder that is a repository itself...
+    let others = at.read(["ls-files", "-z", "--others", "--directory"])?;
+    if others
+        .split('\0')
+        .any(|p| p.ends_with('/') && at.cwd().join(p).join(".git").exists())
+    {
+        return Ok(true);
+    }
+    // ...or holds one: `clean -n` only lists, and names each repository
+    // inside such a folder that it would leave alone.
+    let clean = at.read(["clean", "-n", "-d", "-x"])?;
+    if clean
+        .lines()
+        .any(|l| l.starts_with("Would skip repository "))
+    {
+        return Ok(true);
+    }
+    let index = at.read(["ls-files", "--stage", "-z"])?;
+    Ok(index.split('\0').any(|record| {
+        record
+            .strip_prefix("160000 ")
+            .and_then(|rest| rest.split_once('\t'))
+            .is_some_and(|(_, path)| at.cwd().join(path).join(".git").exists())
+    }))
 }
 
 /// Whether another worktree of `all` (one whose folder is there) lies
@@ -697,6 +746,8 @@ fn tree_hashes(path: &Path) -> Result<Vec<(String, u64)>> {
 fn moved(git: &Git, branch: &str, target: Oid) -> bool {
     !matches!(git.rev(&local_ref(branch)), Ok(Some(at)) if at == target)
 }
+
+const HOLDS_REPOSITORY: &str = "its worktree holds another git repository (a submodule or a clone)";
 
 const MOVED: &str = "it moved since the scan (new commits?), so it was kept.";
 
