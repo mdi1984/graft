@@ -901,3 +901,136 @@ fn a_file_slash_cannot_read_keeps_the_worktree() {
         "{plan:?}"
     );
 }
+
+/// A worktree with another worktree inside its folder (an agent's, in an
+/// ignored folder) is kept: removing it would take the inner one and its
+/// uncommitted work. One that gets such a worktree after the scan is
+/// kept too.
+#[test]
+fn a_worktree_with_another_inside_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let exclude = Path::new(&sh(&main, &["rev-parse", "--git-common-dir"])).join("info");
+    std::fs::create_dir_all(&exclude).unwrap();
+    std::fs::write(main.join(exclude.join("exclude")), ".claude/\n").unwrap();
+    let git = common::git(&main);
+    let names = ["outer-clean", "outer-dirty", "outer-later"];
+    let folders = merged_worktrees(tmp.path(), &git, &main, &names);
+    std::fs::write(folders[1].join("a.txt"), "edited\n").unwrap();
+    let inner = |outer: &Path, name: &str| {
+        let folder = outer.join(".claude").join("worktrees").join(name);
+        let start = Start::NewBranch {
+            name: name.into(),
+            base: "main".into(),
+        };
+        worktree::add(&git, &folder, &start).unwrap();
+        std::fs::write(folder.join("wip.txt"), "wip\n").unwrap();
+        folder
+    };
+    inner(&folders[0], "agent-1");
+    inner(&folders[1], "agent-2");
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    for name in &names[..2] {
+        assert!(
+            plan.kept
+                .iter()
+                .any(|(n, why)| n == name && why.contains("another worktree is inside")),
+            "{name}: {plan:?}"
+        );
+    }
+    let later = candidate(&plan, "outer-later");
+    let agent = inner(&folders[2], "agent-3");
+
+    let outcome = slash::execute(&git, &[later], &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert!(outcome.errors[0].contains("another worktree is inside"));
+    assert!(agent.join("wip.txt").exists());
+    assert!(
+        snapshot::load(&git)
+            .unwrap()
+            .branch("outer-later")
+            .is_some()
+    );
+}
+
+/// A submodule set up after the scan (`git submodule update --init`)
+/// leaves the worktree's status alone, but removing the worktree would
+/// take the submodule's history: it is kept.
+#[test]
+fn a_submodule_set_up_after_the_scan_keeps_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let lib = common::init(&tmp.path().join("lib"));
+    commit(&lib, "l.txt", "lib\n");
+    let file = ["-c", "protocol.file.allow=always"];
+    sh(
+        &main,
+        &[
+            &file[..],
+            &["submodule", "add", "-q", lib.to_str().unwrap(), "lib"],
+        ]
+        .concat(),
+    );
+    sh(&main, &["commit", "-q", "-m", "lib"]);
+    let git = common::git(&main);
+    let folders = merged_worktrees(tmp.path(), &git, &main, &["late-lib"]);
+    let folder = &folders[0];
+    std::fs::write(folder.join("a.txt"), "edited\n").unwrap();
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let chosen = candidate(&plan, "late-lib");
+    assert_eq!(chosen.reason, Reason::Unsaved);
+    sh(
+        folder,
+        &[&file[..], &["submodule", "update", "-q", "--init"]].concat(),
+    );
+
+    let outcome = slash::execute(&git, &[chosen], &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert!(folder.join("lib").join("l.txt").exists());
+}
+
+/// A merge started with `--autostash` keeps the user's changes aside
+/// until it ends. Aborted after the scan, the changes edited and the same
+/// merge started again, only that stash differs: the worktree is kept.
+#[test]
+fn a_merge_restarted_with_other_stashed_changes_keeps_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let git = common::git(&main);
+    let folders = merged_worktrees(tmp.path(), &git, &main, &["stashing"]);
+    let folder = &folders[0];
+    let empty = empty_commit(folder, "HEAD");
+    let merge = [
+        "merge",
+        "-q",
+        "--no-ff",
+        "--no-commit",
+        "--autostash",
+        "-m",
+        "Waiting",
+        &empty,
+    ];
+    std::fs::write(folder.join("a.txt"), "first try\n").unwrap();
+    sh(folder, &merge);
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let chosen = candidate(&plan, "stashing");
+    assert_eq!(chosen.reason, Reason::Unsaved);
+    sh(folder, &["merge", "--abort"]);
+    std::fs::write(folder.join("a.txt"), "second try, longer\n").unwrap();
+    sh(folder, &merge);
+
+    let outcome = slash::execute(&git, &[chosen], &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    sh(folder, &["merge", "--abort"]);
+    let text = std::fs::read_to_string(folder.join("a.txt")).unwrap();
+    assert_eq!(text.replace('\r', ""), "second try, longer\n");
+}

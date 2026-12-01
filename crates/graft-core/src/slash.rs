@@ -21,7 +21,7 @@ use crate::model::{
     Branch, DEFAULT_BRANCHES, InProgress, Oid, RepoSnapshot, Upstream, Worktree, branch_name,
     local_ref,
 };
-use crate::paths::{display, folder_name, glob_match, pattern_list};
+use crate::paths::{display, folder_name, glob_match, is_inside, pattern_list};
 use crate::{refs, remote, repo, snapshot, status, worktree};
 
 /// The branch name patterns Slash never proposes unless the user changes
@@ -273,6 +273,12 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
                     .push(keep("the status of its worktree could not be read"));
                 continue;
             }
+            // Removing it would take the worktree inside its folder (an
+            // agent's sub-worktree in an ignored folder) with it.
+            Some(wt) if holds_worktree(&snap.worktrees, &wt.path) => {
+                out.kept.push(keep("another worktree is inside its folder"));
+                continue;
+            }
             Some(wt) => Some(wt),
             None => None,
         };
@@ -372,10 +378,13 @@ pub fn execute(
     mut on_progress: impl FnMut(Progress),
 ) -> Outcome {
     let mut outcome = Outcome::default();
-    let removals: Vec<&Candidate> = chosen
+    let mut removals: Vec<&Candidate> = chosen
         .iter()
         .filter(|c| c.reason != Reason::MissingWorktree && c.worktree.is_some())
         .collect();
+    // Inner folders first: an outer worktree goes only once nothing else
+    // is inside it.
+    removals.sort_by_key(|c| std::cmp::Reverse(c.worktree.as_ref().map(|p| p.as_os_str().len())));
     let prune = chosen.iter().any(|c| c.reason == Reason::MissingWorktree);
     let deletions = chosen
         .iter()
@@ -406,12 +415,19 @@ pub fn execute(
             (Some(branch), Some(target)) if moved(git, branch, target) => Err(anyhow!(
                 "its branch {branch} moved since the scan (new commits?), so both were kept."
             )),
+            _ if snapshot::load_worktrees(git, git.cwd())
+                .map_or(true, |all| holds_worktree(&all, path)) =>
+            {
+                Err(anyhow!(
+                    "another worktree is inside its folder, so it was kept with its branch."
+                ))
+            }
             // Uncommitted work goes only as the user saw it: anything
             // changed since (an agent still working there) keeps it.
             _ => match &c.unsaved {
                 Some(unsaved)
-                    if unsaved_state(git, path).ok().map(|now| now.state)
-                        != Some(unsaved.state.clone()) =>
+                    if !unsaved_state(git, path)
+                        .is_ok_and(|now| now.state == unsaved.state && !now.holds_repository) =>
                 {
                     Err(anyhow!(
                         "it changed since the scan, so it was kept with its branch. \
@@ -522,11 +538,13 @@ fn unsaved_what(changed: usize, op: Option<&InProgress>) -> String {
 }
 
 /// The files and folders in a git dir that hold an unfinished operation:
-/// what it is about (the commit merged or picked), its message and the
-/// steps still to do.
-const OPERATION_FILES: [&str; 7] = [
+/// what it is about (the commit merged or picked), its message, the steps
+/// still to do and the changes a merge put aside (`--autostash`).
+const OPERATION_FILES: [&str; 9] = [
     "MERGE_HEAD",
     "MERGE_MSG",
+    "MERGE_MODE",
+    "MERGE_AUTOSTASH",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
     "rebase-merge",
@@ -574,13 +592,20 @@ fn unsaved_state(git: &Git, path: &Path) -> Result<Unsaved> {
     let mut holds_repository = dir.is_some_and(|d| d.join("modules").exists());
     for entry in &status.entries {
         let file = at.cwd().join(&entry.path);
-        let meta = std::fs::symlink_metadata(&file).ok();
+        let meta = present(std::fs::symlink_metadata(&file), &file)?;
         if meta.as_ref().is_some_and(|m| m.is_dir()) && file.join(".git").exists() {
             holds_repository = true;
         }
         let seen = match &meta {
             Some(m) => {
-                let link = m.is_symlink().then(|| std::fs::read_link(&file).ok());
+                let link = if m.is_symlink() {
+                    Some(
+                        std::fs::read_link(&file)
+                            .with_context(|| format!("could not read {}", display(&file)))?,
+                    )
+                } else {
+                    None
+                };
                 let content = if m.is_file() {
                     Some(file_hash(&file)?)
                 } else {
@@ -599,6 +624,34 @@ fn unsaved_state(git: &Git, path: &Path) -> Result<Unsaved> {
         holds_repository,
         never_pushed: false,
     })
+}
+
+/// Whether another worktree of `all` (one whose folder is there) lies
+/// inside the folder `path`.
+fn holds_worktree(all: &[Worktree], path: &Path) -> bool {
+    all.iter()
+        .any(|wt| !wt.prunable && is_inside(&wt.path, path))
+}
+
+/// What reading `path`'s details gave: nothing if it is not there, an
+/// error if it is but can't be read.
+fn present(
+    read: std::io::Result<std::fs::Metadata>,
+    path: &Path,
+) -> Result<Option<std::fs::Metadata>> {
+    match read {
+        Ok(meta) => Ok(Some(meta)),
+        // A deleted file, or one whose folder became a file.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(anyhow!(e).context(format!("could not read {}", display(path)))),
+    }
 }
 
 /// A fingerprint of the file at `path`'s content, read in pieces.
@@ -621,7 +674,7 @@ fn file_hash(path: &Path) -> Result<u64> {
 /// Each file under `path` (or `path` itself, if it is a file) with the
 /// fingerprint of its content; nothing if it does not exist.
 fn tree_hashes(path: &Path) -> Result<Vec<(String, u64)>> {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Some(meta) = present(std::fs::metadata(path), path)? else {
         return Ok(Vec::new());
     };
     if meta.is_file() {

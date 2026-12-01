@@ -290,13 +290,14 @@ fn base_picker(
     // What could be merged into the branch is what it can be reviewed
     // against (a detached HEAD: every branch).
     let current = wt.branch.as_deref().unwrap_or_default();
-    let choices = project.favorites_first(snap.merge_choices(current));
     egui::ComboBox::from_id_salt("review-base")
         .selected_text(RichText::new(base.unwrap_or("pick a branch")).font(theme::mono()))
         .height(360.0)
         // A click on a star keeps the list open.
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
+            // Built only while the list is open.
+            let choices = project.favorites_first(snap.merge_choices(current));
             let mut was_favorite = false;
             for &(name, favorite) in &choices {
                 if was_favorite && !favorite {

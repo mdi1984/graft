@@ -70,7 +70,8 @@ Promises the code doesn't make obvious; keep them when changing a feature.
   with exit code and output; errors become readable notifications.
 - Clone, fetch, push and pull show progress and can be cancelled.
 - Slash never touches the current or default branch, protected patterns,
-  locked worktrees, ones whose status can't be read, or ones with
+  locked worktrees, ones whose status can't be read, ones with another
+  worktree inside their folder, or ones with
   uncommitted work that hold another repository (a submodule or a clone)
   (these show under Kept, grouped by reason, never checkable); removes
   worktrees before their branches; "never pushed" and "no commits yet"

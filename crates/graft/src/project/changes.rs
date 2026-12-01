@@ -979,10 +979,18 @@ impl Project {
             LineOp::Unstage => ("Unstaging", "unstaged"),
             LineOp::Discard => ("Discarding", "discarded"),
         };
-        let unchanged = self.diff_view.as_ref().is_some_and(|v| {
-            v.key == key && v.diff.as_ref() == Some(&diff) && v.line_staging().is_some()
-        });
-        if !unchanged {
+        let shown = self
+            .diff_view
+            .as_ref()
+            .filter(|v| v.key == key && v.diff.as_ref() == Some(&diff));
+        if shown.is_some_and(|v| v.line_staging().is_none()) {
+            self.notices.push(format!(
+                "Single lines and hunks can't be {done} while whitespace is hidden. \
+                 Show whitespace, or use the whole file."
+            ));
+            return;
+        }
+        if shown.is_none() {
             self.notices.push(format!(
                 "{} changed in the meantime, so nothing was {done}. Check the diff and try again.",
                 key.path
@@ -1992,6 +2000,17 @@ mod tests {
         assert!(view.diff.as_ref().unwrap().hunks.is_empty());
         assert_eq!(view.line_staging(), None);
         assert_eq!(view.staging, Some(Staging::Unstaged));
+        // A hunk asked for while whitespace is hidden says why nothing
+        // happened, not that the file changed.
+        let hunk = view.change_lines(LineOp::Stage, Some(0)).unwrap();
+        project.apply(hunk);
+        assert_eq!(
+            project.notices.last().map(String::as_str),
+            Some(
+                "Single lines and hunks can't be staged while whitespace is hidden. \
+                 Show whitespace, or use the whole file."
+            )
+        );
 
         project.apply(Action::StageFiles(vec!["f.txt".to_owned()]));
         wait(&mut project, "the file was never staged", |p| {

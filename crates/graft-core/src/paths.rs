@@ -16,17 +16,28 @@ pub fn native(path: &str) -> PathBuf {
 /// Compare paths the way Windows does: case-insensitive, either slash, no
 /// trailing separator, `\\wsl$` and `\\wsl.localhost` alike.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| match wsl_parts(p) {
+    compared(a) == compared(b)
+}
+
+/// Whether `inner` lies inside the folder `outer` (not `outer` itself),
+/// compared like [`same_path`].
+pub fn is_inside(inner: &Path, outer: &Path) -> bool {
+    let slashes = |p: &Path| compared(p).replace('\\', "/");
+    slashes(inner).starts_with(&format!("{}/", slashes(outer)))
+}
+
+/// `path` as [`same_path`] compares it.
+fn compared(path: &Path) -> String {
+    match wsl_parts(path) {
         Some(parts) => format!(r"\\wsl\{}{}", parts.distro, parts.linux)
             .trim_end_matches('/')
             .to_lowercase(),
-        None => p
+        None => path
             .to_string_lossy()
             .replace('/', "\\")
             .trim_end_matches('\\')
             .to_lowercase(),
-    };
-    norm(a) == norm(b)
+    }
 }
 
 /// A path for showing: `/home/x/app (Ubuntu)` for one inside WSL.
@@ -174,6 +185,14 @@ mod tests {
             Path::new(r"\\wsl.localhost\Debian\home\app")
         ));
         assert!(same_path(Path::new(r"C:\Dev\x\"), Path::new("c:/dev/x")));
+        let inside = |a: &str, b: &str| is_inside(Path::new(a), Path::new(b));
+        assert!(inside(r"C:\Dev\x\.claude\worktrees\b", "c:/dev/x"));
+        assert!(!inside(r"C:\Dev\x", r"C:\Dev\x\"));
+        assert!(!inside(r"C:\Dev\xy\b", r"C:\Dev\x"));
+        assert!(inside(
+            r"\\wsl.localhost\Ubuntu\home\me\x\sub",
+            r"\\wsl$\Ubuntu\home\me\x"
+        ));
     }
 
     #[test]
