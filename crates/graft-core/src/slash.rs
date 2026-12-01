@@ -13,13 +13,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::cli::{Git, Progress};
 use crate::jobs::CancelToken;
 use crate::model::{
-    Branch, DEFAULT_BRANCHES, EntryKind, InProgress, Oid, RepoSnapshot, Upstream, Worktree,
-    branch_name, local_ref,
+    Branch, DEFAULT_BRANCHES, InProgress, Oid, RepoSnapshot, Upstream, Worktree, branch_name,
+    local_ref,
 };
 use crate::paths::{display, folder_name, glob_match, pattern_list};
 use crate::{refs, remote, repo, snapshot, status, worktree};
@@ -71,6 +71,12 @@ pub struct Unsaved {
     state: String,
     /// The branch the worktree was on (or rebasing) in that state.
     branch: Option<String>,
+    /// Whether the worktree holds another repository (a submodule or a
+    /// clone): Slash keeps such worktrees.
+    holds_repository: bool,
+    /// Whether the branch was never pushed: its commits exist only here
+    /// (Recently slashed can bring the branch back).
+    pub never_pushed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,7 +283,14 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
                 // Switched to another branch since the snapshot: this read
                 // is not about `name`.
                 Ok(unsaved) if unsaved.branch.as_deref() != Some(name) => {
-                    out.kept.push(keep("its worktree changed during the scan"));
+                    out.kept
+                        .push(keep("its worktree changed during the scan (scan again)"));
+                    continue;
+                }
+                Ok(unsaved) if unsaved.holds_repository => {
+                    out.kept.push(keep(
+                        "its worktree holds another git repository (a submodule or a clone)",
+                    ));
                     continue;
                 }
                 Ok(unsaved) => Some(unsaved).filter(|u| !u.what.is_empty()),
@@ -307,6 +320,10 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
             (Reason::Merged, created) => (reason, created.is_some() || worktree.is_none()),
             (reason, _) => (reason, reason != Reason::NeverPushed),
         };
+        let unsaved = unsaved.map(|u| Unsaved {
+            never_pushed: reason == Reason::NeverPushed,
+            ..u
+        });
         let (reason, suggested) = match unsaved {
             Some(_) => (Reason::Unsaved, false),
             None => (reason, suggested),
@@ -407,10 +424,12 @@ pub fn execute(
                 None if repo::in_progress(path).is_some() => Err(anyhow!(
                     "a merge or rebase started there since the scan, so it was kept with its branch."
                 )),
-                // Nor one that went on with another branch.
-                None if c.branch.as_ref().is_some_and(|b| {
-                    git.at(path).current_branch().ok().flatten().as_ref() != Some(b)
-                }) =>
+                // Nor one that went on with another branch (a folder deleted
+                // since is git's to forget).
+                None if path.exists()
+                    && c.branch.as_ref().is_some_and(|b| {
+                        git.at(path).current_branch().ok().flatten().as_ref() != Some(b)
+                    }) =>
                 {
                     Err(anyhow!(
                         "another branch or commit was checked out there since the scan, \
@@ -477,28 +496,13 @@ pub fn execute(
     outcome
 }
 
-/// What removing a worktree with `changed` files, the git repositories
-/// `inner` inside it and `op` in progress would lose, for the dialog.
-fn unsaved_what(changed: usize, inner: &[&str], op: Option<&InProgress>) -> String {
-    let files = match changed {
+/// What removing a worktree with `changed` files and `op` in progress
+/// would lose, for the dialog.
+fn unsaved_what(changed: usize, op: Option<&InProgress>) -> String {
+    let changes = match changed {
         0 => None,
         1 => Some("1 file with uncommitted changes".to_owned()),
         n => Some(format!("{n} files with uncommitted changes")),
-    };
-    let repos = match inner {
-        [] => None,
-        [one] => Some(format!(
-            "the git repository {one} inside it, with its history"
-        )),
-        many => Some(format!(
-            "{} git repositories inside it ({}), with their history",
-            many.len(),
-            many.join(", ")
-        )),
-    };
-    let changes = match (files, repos) {
-        (Some(files), Some(repos)) => Some(format!("{files} and {repos}")),
-        (files, repos) => files.or(repos),
     };
     let unfinished = op.map(|op| {
         let what = match op.kind {
@@ -517,37 +521,39 @@ fn unsaved_what(changed: usize, inner: &[&str], op: Option<&InProgress>) -> Stri
     }
 }
 
-/// The files in a git dir that hold the rest of an unfinished operation:
-/// its message and the steps still to do.
-const OPERATION_FILES: [&str; 6] = [
+/// The files and folders in a git dir that hold an unfinished operation:
+/// what it is about (the commit merged or picked), its message and the
+/// steps still to do.
+const OPERATION_FILES: [&str; 7] = [
+    "MERGE_HEAD",
     "MERGE_MSG",
-    "rebase-merge/git-rebase-todo",
-    "rebase-merge/message",
-    "rebase-apply/next",
-    "rebase-apply/last",
-    "sequencer/todo",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
 ];
 
 /// The uncommitted work in the worktree at `path`: what removing it would
 /// lose, and its state, to tell whether it changed. The state is any
-/// operation in progress with the files that hold its rest, git's status
-/// (the branch and commit, every changed, new and conflicted file, and what
-/// is staged of each) and each such file's size, time of last change,
-/// content and link target. A repository inside the worktree (one git
-/// lists as a folder, or a submodule) adds its own state. Ahead and behind
-/// are left out: a fetch changes them, not the work.
+/// operation in progress with the files that hold it, git's status (the
+/// branch and commit, every changed, new and conflicted file, and what is
+/// staged of each) and each such file's size, time of last change, content
+/// and link target. Ahead and behind are left out: a fetch changes them,
+/// not the work. A file that can't be read is an error: Slash can't tell
+/// whether it changed.
 fn unsaved_state(git: &Git, path: &Path) -> Result<Unsaved> {
     let at = git.at(path);
     let raw = status::porcelain(&at)?;
     let status = status::parse(&raw);
     let op = repo::in_progress(at.cwd());
+    let dir = repo::git_dir(at.cwd());
     let mut state = format!("{op:?}");
     if op.is_some()
-        && let Some(dir) = repo::git_dir(at.cwd())
+        && let Some(dir) = &dir
     {
         for name in OPERATION_FILES {
-            let text = std::fs::read(dir.join(name)).ok().map(|b| content_hash(&b));
-            state.push_str(&format!("\n{name} {text:?}"));
+            state.push_str(&format!("\n{name} {:?}", tree_hashes(&dir.join(name))?));
         }
     }
     let mut branch = op.as_ref().and_then(|op| op.branch.clone());
@@ -562,39 +568,75 @@ fn unsaved_state(git: &Git, path: &Path) -> Result<Unsaved> {
             state.push_str(&String::from_utf8_lossy(record));
         }
     }
-    let mut inner = Vec::new();
+    // A submodule keeps its own history in this worktree's git dir; a
+    // repository cloned into the folder has its own. Removing the worktree
+    // would take either, with commits that may be nowhere else.
+    let mut holds_repository = dir.is_some_and(|d| d.join("modules").exists());
     for entry in &status.entries {
         let file = at.cwd().join(&entry.path);
         let meta = std::fs::symlink_metadata(&file).ok();
-        let seen = meta.as_ref().map(|m| {
-            let link = m.is_symlink().then(|| std::fs::read_link(&file).ok());
-            let content = m
-                .is_file()
-                .then(|| std::fs::read(&file).ok().map(|b| content_hash(&b)));
-            (m.len(), m.modified().ok(), link, content)
-        });
-        state.push_str(&format!("\n{} {seen:?}", entry.path));
-        if meta.is_some_and(|m| m.is_dir()) && file.join(".git").exists() {
-            state.push('\n');
-            state.push_str(&unsaved_state(git, &file)?.state);
-            if entry.kind == EntryKind::Untracked {
-                inner.push(entry.path.as_str());
-            }
+        if meta.as_ref().is_some_and(|m| m.is_dir()) && file.join(".git").exists() {
+            holds_repository = true;
         }
+        let seen = match &meta {
+            Some(m) => {
+                let link = m.is_symlink().then(|| std::fs::read_link(&file).ok());
+                let content = if m.is_file() {
+                    Some(file_hash(&file)?)
+                } else {
+                    None
+                };
+                Some((m.len(), m.modified().ok(), link, content))
+            }
+            None => None,
+        };
+        state.push_str(&format!("\n{} {seen:?}", entry.path));
     }
     Ok(Unsaved {
-        what: unsaved_what(status.entries.len() - inner.len(), &inner, op.as_ref()),
+        what: unsaved_what(status.entries.len(), op.as_ref()),
         state,
         branch,
+        holds_repository,
+        never_pushed: false,
     })
 }
 
-/// A fingerprint of `bytes`, to tell whether a file's content changed.
-fn content_hash(bytes: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
+/// A fingerprint of the file at `path`'s content, read in pieces.
+fn file_hash(path: &Path) -> Result<u64> {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("could not read {}", display(path)))?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(hasher.finish());
+        }
+        hasher.write(&buffer[..n]);
+    }
+}
+
+/// Each file under `path` (or `path` itself, if it is a file) with the
+/// fingerprint of its content; nothing if it does not exist.
+fn tree_hashes(path: &Path) -> Result<Vec<(String, u64)>> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(Vec::new());
+    };
+    if meta.is_file() {
+        return Ok(vec![(String::new(), file_hash(path)?)]);
+    }
+    let mut out = Vec::new();
+    let mut entries: Vec<_> = std::fs::read_dir(path)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        for (inner, hash) in tree_hashes(&entry.path())? {
+            out.push((format!("{name}/{inner}"), hash));
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `branch` no longer points at `target`, the commit the scan saw

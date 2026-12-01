@@ -356,8 +356,10 @@ pub fn load_expanded(
     if !matches_old(&diff, &old, whitespace) {
         return Ok((diff, None));
     }
+    let shown = |d: &FileDiff| d.hunks.iter().map(|h| h.lines.len()).sum::<usize>();
+    let before = shown(&diff);
     let gaps = expand(&mut diff, &old, reveal, keep);
-    if whitespace == Whitespace::Ignore {
+    if whitespace == Whitespace::Ignore && shown(&diff) > before {
         new_side_context(git, source, path, old_path, &old, &mut diff)?;
     }
     Ok((diff, Some(gaps)))
@@ -365,7 +367,8 @@ pub fn load_expanded(
 
 /// With whitespace ignored, the unchanged lines [`expand`] filled in from
 /// the old version may differ from the new one in whitespace: show them as
-/// they are now, from a diff that holds every line.
+/// they are now, from a diff that holds every line. If the file changed
+/// between the two reads (the changes differ), `diff` stays as it is.
 fn new_side_context(
     git: &Git,
     source: &Source,
@@ -384,6 +387,24 @@ fn new_side_context(
         Whitespace::Ignore,
         Some(lines + added + 1),
     )?;
+    take_new_side(diff, &whole);
+    Ok(())
+}
+
+/// Give the unchanged lines of `diff` their text from `whole`, the same
+/// file's diff with every line, if both show the same changes; else leave
+/// `diff` alone (the file changed between the reads). Returns whether it
+/// took them.
+fn take_new_side(diff: &mut FileDiff, whole: &FileDiff) -> bool {
+    fn changes(d: &FileDiff) -> impl Iterator<Item = &Line> {
+        d.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.is_change())
+    }
+    if !changes(diff).eq(changes(whole)) {
+        return false;
+    }
     let now: HashMap<u32, &Line> = whole
         .hunks
         .iter()
@@ -399,7 +420,7 @@ fn new_side_context(
             line.no_newline = new.no_newline;
         }
     }
-    Ok(())
+    true
 }
 
 /// Whether every old line the diff shows is in `old` at its number. With
@@ -1037,6 +1058,33 @@ index 111..222 100644
             .flat_map(|h| &h.lines)
             .map(|l| (l.old_no, l.new_no, l.text()))
             .collect()
+    }
+
+    /// With whitespace hidden, filled-in lines take the new version's text
+    /// from a whole-file diff, but only if it shows the same changes: a
+    /// file edited between the two reads keeps the first read.
+    #[test]
+    fn filled_in_lines_take_the_new_side_only_from_the_same_changes() {
+        let whole = |five: &str| {
+            let text = format!(
+                "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n\
+                 @@ -1,12 +1,13 @@\n 1\n \t2\n 3\n 4\n-5\n+{five}\n 6\n 7\n 8\n\
+                 -9\n+nine\n+nine and a bit\n 10\n 11\n 12\n\\ No newline at end of file\n"
+            );
+            parse(text.as_bytes())
+        };
+        let line_two = |d: &FileDiff| {
+            let mut lines = d.hunks.iter().flat_map(|h| &h.lines);
+            lines.find(|l| l.new_no == Some(2)).unwrap().content.clone()
+        };
+        let mut d = parse(TWO_HUNKS);
+        expand(&mut d, OLD, |_, _| true, |_, _| false);
+        assert_eq!(line_two(&d), b"2");
+        // Edited in between: "five" became "five!".
+        assert!(!take_new_side(&mut d, &whole("five!")));
+        assert_eq!(line_two(&d), b"2");
+        assert!(take_new_side(&mut d, &whole("five")));
+        assert_eq!(line_two(&d), b"\t2");
     }
 
     #[test]

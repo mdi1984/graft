@@ -359,6 +359,17 @@ fn candidate_row(
             ui.add_space(24.0);
             small_text(ui, &format!("Loses {}", unsaved.what), color::dirty_fg());
         });
+        if unsaved.never_pushed {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                small_text(
+                    ui,
+                    "Never pushed: its commits exist only on this computer \
+                     (Recently slashed can bring the branch back)",
+                    color::dirty_fg(),
+                );
+            });
+        }
     }
 }
 
