@@ -537,7 +537,7 @@ fn inherited_config(count: usize) -> Vec<String> {
 ///
 /// Most of them undo user settings that change the output Graft reads, so every
 /// command (and every caller) gets git's plain machine-readable form.
-const CONFIG: [(&str, &str); 9] = [
+const CONFIG: [(&str, &str); 10] = [
     // Paths past Windows' old 260-character limit (deep node_modules or
     // target folders), e.g. when removing a worktree. Off by default in Git
     // for Windows.
@@ -545,6 +545,9 @@ const CONFIG: [(&str, &str); 9] = [
     // Paths in git's output as they are (UTF-8), not with non-ASCII bytes
     // escaped as octal: Graft shows and passes them back as they come.
     ("core.quotepath", "false"),
+    // No hint that a sparse index expands when Slash lists a worktree's
+    // files: it would read as a problem in the console.
+    ("advice.sparseIndexExpanded", "false"),
     // No "gpg: Signature made ..." lines in `show`/`log` output (commit
     // messages, details, file history).
     ("log.showSignature", "false"),

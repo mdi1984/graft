@@ -15,7 +15,7 @@ use egui::{
     Align, Align2, Color32, Frame, Galley, Key, Margin, Painter, Panel, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use graft_core::diff::{FileDiff, Gap, Hunk, Kind, Line, Source, display_width};
+use graft_core::diff::{FileDiff, Gap, Hunk, Kind, Line, Source, Whitespace, display_width};
 use graft_core::ops::LineOp;
 use graft_core::syntax::{Spans, Token};
 
@@ -452,12 +452,23 @@ pub fn body(
         return;
     }
     if let Some(moved) = diff.moved_unchanged() {
+        // "Content unchanged" is not known while whitespace is hidden.
+        let moved = match &diff.renamed_from {
+            Some(old) if view.whitespace == Whitespace::Ignore => format!(
+                "Moved from {old}. Anything else that changed is only whitespace, \
+                 which is hidden. Show whitespace to see every change."
+            ),
+            _ => moved,
+        };
         empty_state(ui, "Moved", &moved);
         return;
     }
     if diff.hunks.is_empty() {
         let detail = if view.key.source == Source::Unstaged && diff.is_combined() {
             "This file has a merge conflict."
+        } else if view.whitespace == Whitespace::Ignore {
+            "Only whitespace or the file mode changed, or the file is empty. \
+             Show whitespace to see every change."
         } else {
             "Only the file mode or whitespace changed, or the file is empty."
         };
@@ -585,7 +596,7 @@ fn side_by_side(
     let wrap_width = wrap.then_some(wrap_width(width / 2.0 - 1.0, true));
     let char_width = char_width(ui);
     let painter = ui.painter().clone();
-    let layout = layout(diff, view.gaps.as_deref(), view.staging.is_some());
+    let layout = layout(diff, view.gaps.as_deref(), view.line_staging().is_some());
     let rows = rows(diff, &layout, &blocks, true, |at| {
         line_rows(&painter, view, diff, at, wrap_width, char_width)
     });
@@ -812,6 +823,7 @@ fn header(ui: &mut Ui, view: &DiffView, can: &Can, settings: &Settings, actions:
                         }
                     }
                     whole_file_button(ui, view, settings, actions);
+                    whitespace_button(ui, view, settings, actions);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let (rect, _) = ui.allocate_exact_size(vec2(18.0, 30.0), Sense::hover());
                         paint_change_letter(ui, rect.left(), rect.center().y, letter);
@@ -862,6 +874,38 @@ pub fn whole_file_button(ui: &mut Ui, view: &DiffView, settings: &Settings, acti
     }
 }
 
+/// "Hide whitespace" / "Show whitespace", for text diffs. It follows the
+/// setting, not the shown diff, so it reads right while a diff reloads.
+pub fn whitespace_button(ui: &mut Ui, view: &DiffView, settings: &Settings, actions: &mut Actions) {
+    if view.diff.as_ref().is_some_and(|d| d.binary) {
+        return;
+    }
+    let hidden = settings.ignore_whitespace;
+    let (label, tip) = if hidden {
+        let tip = if view.staging.is_some() {
+            "Show changes that only touch spaces, tabs or indentation. \
+             Single lines and hunks can be staged again then."
+        } else {
+            "Show changes that only touch spaces, tabs or indentation"
+        };
+        ("Show whitespace", tip)
+    } else {
+        let tip = if view.staging.is_some() {
+            "Hide changes that only touch spaces, tabs or indentation. \
+             Until you show them again, only whole files can be staged."
+        } else {
+            "Hide changes that only touch spaces, tabs or indentation"
+        };
+        ("Hide whitespace", tip)
+    };
+    if button(ui, label, ButtonKind::Secondary, true)
+        .on_hover_text(tip)
+        .clicked()
+    {
+        actions.app(AppAction::ToggleIgnoreWhitespace);
+    }
+}
+
 fn selection_bar(ui: &mut Ui, view: &DiffView, can: &Can, actions: &mut Actions) {
     Panel::bottom("diff-selection")
         .frame(
@@ -883,7 +927,7 @@ fn selection_bar(ui: &mut Ui, view: &DiffView, can: &Can, actions: &mut Actions)
                         .size(theme::SMALL_SIZE),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match view.staging {
+                    match view.line_staging() {
                         Some(Staging::Staged) => {
                             if can
                                 .why_not(button(ui, "Unstage lines", ButtonKind::Primary, can.ok))
@@ -947,7 +991,7 @@ fn lines(
     let wrap_width = wrap.then_some(wrap_width(width, false));
     let char_width = char_width(ui);
     let painter = ui.painter().clone();
-    let layout = layout(diff, view.gaps.as_deref(), view.staging.is_some());
+    let layout = layout(diff, view.gaps.as_deref(), view.line_staging().is_some());
     let rows = rows(diff, &layout, &blocks, false, |at| {
         line_rows(&painter, view, diff, at, wrap_width, char_width)
     });
@@ -980,7 +1024,7 @@ fn lines(
                         let line = &diff.hunks[at.0].lines[at.1];
                         // Review picks lines to comment on; File status
                         // selects them to stage.
-                        let editable = marks.is_none() && view.staging.is_some();
+                        let editable = marks.is_none() && view.line_staging().is_some();
                         let selected = editable && view.selection.contains(&at);
                         paint_line(
                             ui, rect, view, line, at, part, text_x, wrap_width, selected, editable,
@@ -1025,7 +1069,7 @@ fn hunk_row(
 ) {
     paint_hunk_header(ui, rect, &diff.hunks[h], GUTTER);
 
-    let Some(staging) = view.staging else {
+    let Some(staging) = view.line_staging() else {
         return;
     };
     // Buttons stick to the visible right edge, not the scrolled content.

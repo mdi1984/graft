@@ -16,6 +16,7 @@ use super::widgets::{
 };
 use crate::keys;
 use crate::project::{Action, FileHistoryMode, FileHistoryView, Project};
+use crate::settings::Settings;
 use crate::text::plural;
 use crate::theme::{self, color};
 use crate::ui::Actions;
@@ -27,7 +28,7 @@ pub fn show(ui: &mut Ui, project: &Project, actions: &mut Actions) {
     let Some(view) = &project.file_history else {
         return;
     };
-    toolbar(ui, view, actions);
+    toolbar(ui, view, project.settings(), actions);
     let commits = match &view.commits {
         None => {
             waiting(ui);
@@ -77,7 +78,7 @@ pub fn show(ui: &mut Ui, project: &Project, actions: &mut Actions) {
     }
 }
 
-fn toolbar(ui: &mut Ui, view: &FileHistoryView, actions: &mut Actions) {
+fn toolbar(ui: &mut Ui, view: &FileHistoryView, settings: &Settings, actions: &mut Actions) {
     Panel::top("file-history-bar")
         .frame(
             Frame::new()
@@ -109,6 +110,12 @@ fn toolbar(ui: &mut Ui, view: &FileHistoryView, actions: &mut Actions) {
                         if ui.selectable_label(view.mode == mode, label).clicked() {
                             actions.push(Action::SetFileHistoryMode(mode));
                         }
+                    }
+                    if view.mode == FileHistoryMode::Changes
+                        && let Some(diff) = &view.diff
+                    {
+                        ui.add_space(8.0);
+                        diff_view::whitespace_button(ui, diff, settings, actions);
                     }
                 });
             });

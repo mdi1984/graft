@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use graft_core::paths::folder_name;
-use graft_core::slash::{self, Candidate, Outcome, Plan, Slashed};
+use graft_core::slash::{self, Candidate, Outcome, Plan, Reason, Slashed};
 use graft_core::{Oid, is_cancelled};
 use serde::{Deserialize, Serialize};
 
@@ -90,11 +90,57 @@ impl SlashView {
             .collect()
     }
 
-    /// Whether every shown candidate is checked (and at least one shows):
-    /// then the link unchecks them.
-    pub fn all_shown_checked(&self) -> bool {
-        let shown = self.shown();
-        !shown.is_empty() && shown.iter().all(|(i, _)| self.is_checked(*i))
+    /// The shown candidates of one group (`reason`), or all of them.
+    /// Never the ones only checked one by one (see
+    /// [`Reason::checks_together`]).
+    fn shown_in(&self, reason: Option<Reason>) -> Vec<usize> {
+        self.shown()
+            .into_iter()
+            .filter(|(_, c)| c.reason.checks_together())
+            .filter(|(_, c)| reason.is_none_or(|r| c.reason == r))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The link over the shown rows (all, or the group `reason`): `false`
+    /// checks them, `true` unchecks them (every row it could check is
+    /// checked, or it could check none but some row is checked by hand),
+    /// `None` shows no link.
+    pub fn check_link(&self, reason: Option<Reason>) -> Option<bool> {
+        if !self.shown_in(reason).is_empty() {
+            return Some(self.all_shown_checked(reason));
+        }
+        let checked = self
+            .shown()
+            .into_iter()
+            .any(|(i, c)| reason.is_none_or(|r| c.reason == r) && self.is_checked(i));
+        checked.then_some(true)
+    }
+
+    /// Whether every shown candidate (of the group `reason`, or of all)
+    /// is checked, and at least one shows: then the link unchecks them.
+    fn all_shown_checked(&self, reason: Option<Reason>) -> bool {
+        let shown = self.shown_in(reason);
+        !shown.is_empty() && shown.iter().all(|i| self.is_checked(*i))
+    }
+
+    /// The Kept branches the filter shows, grouped by why they are kept,
+    /// in the order the groups first come up.
+    pub fn kept_groups(&self) -> Vec<(&str, Vec<&str>)> {
+        let Some(Ok(plan)) = &self.plan else {
+            return Vec::new();
+        };
+        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (name, why) in &plan.kept {
+            if !self.shows(Some(name), None) {
+                continue;
+            }
+            match groups.iter_mut().find(|(w, _)| w == why) {
+                Some((_, names)) => names.push(name),
+                None => groups.push((why, vec![name])),
+            }
+        }
+        groups
     }
 
     /// What the list says instead of rows, given whether any row of any
@@ -178,14 +224,24 @@ impl Project {
         }
     }
 
-    /// Check (or uncheck) every shown candidate; hidden ones keep theirs.
-    pub(super) fn check_shown_slash(&mut self, on: bool) {
+    /// Check the shown rows (all, or the group `reason`), or uncheck them.
+    /// Unchecking also takes the rows only checked one by one: it is the
+    /// safe way.
+    pub(super) fn check_shown_slash(&mut self, reason: Option<Reason>, on: bool) {
         let Some(view) = &mut self.slash else { return };
         if view.running {
             return;
         }
-        let shown: Vec<usize> = view.shown().into_iter().map(|(i, _)| i).collect();
-        for i in shown {
+        let rows = if on {
+            view.shown_in(reason)
+        } else {
+            view.shown()
+                .into_iter()
+                .filter(|(_, c)| reason.is_none_or(|r| c.reason == r))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        for i in rows {
             if let Some(check) = view.checked.get_mut(i) {
                 *check = on;
             }
@@ -413,13 +469,13 @@ mod tests {
 
         // Unchecking the shown rows leaves the hidden ones as they were.
         project.apply(Action::SetSlashFilter("omega".to_owned()));
-        assert!(project.slash.as_ref().unwrap().all_shown_checked());
-        project.apply(Action::CheckShownSlash(false));
+        assert!(project.slash.as_ref().unwrap().all_shown_checked(None));
+        project.apply(Action::CheckShownSlash(None, false));
         assert!(rows(&project).1.is_empty());
         project.apply(Action::SetSlashFilter(String::new()));
         assert_eq!(rows(&project).1, ["alpha-fix", "beta"]);
         project.apply(Action::SetSlashFilter("omega".to_owned()));
-        project.apply(Action::CheckShownSlash(true));
+        project.apply(Action::CheckShownSlash(None, true));
 
         // Clearing the filter brings the hidden checks back.
         project.apply(Action::SetSlashFilter(String::new()));
@@ -478,6 +534,92 @@ mod tests {
             view.empty_note(false).as_deref(),
             Some("Nothing matches 'xyz'.")
         );
+    }
+
+    /// Each group's link checks or unchecks only that group's shown rows,
+    /// and Kept groups its branches by why they are kept.
+    #[test]
+    fn groups_check_on_their_own_and_kept_is_grouped() {
+        let candidate = |reason, branch: &str, suggested| Candidate {
+            reason,
+            branch: Some(branch.to_owned()),
+            target: None,
+            worktree: None,
+            suggested,
+            unsaved: None,
+        };
+        let kept = |name: &str, why: &str| (name.to_owned(), why.to_owned());
+        let plan = Plan {
+            candidates: vec![
+                candidate(Reason::Merged, "done", true),
+                candidate(Reason::NoCommitsYet, "new-a", false),
+                candidate(Reason::NoCommitsYet, "new-b", false),
+                candidate(Reason::NeverPushed, "idea", false),
+                candidate(Reason::Unsaved, "wip", false),
+            ],
+            kept: vec![
+                kept("main", "protected name"),
+                kept("held", "its worktree is locked"),
+                kept("release/1", "protected name"),
+            ],
+            ..Default::default()
+        };
+        let checked = plan.candidates.iter().map(|c| c.suggested).collect();
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", "main"]);
+        let mut project = open(tmp.path());
+        project.slash = Some(SlashView {
+            plan: Some(Ok(plan)),
+            checked,
+            filter: String::new(),
+            running: false,
+            outcome: None,
+        });
+        let new = Some(Reason::NoCommitsYet);
+        fn view(p: &Project) -> &SlashView {
+            p.slash.as_ref().unwrap()
+        }
+        assert!(!view(&project).all_shown_checked(new));
+        project.apply(Action::CheckShownSlash(new, true));
+        assert!(view(&project).all_shown_checked(new));
+        assert!(!view(&project).all_shown_checked(Some(Reason::NeverPushed)));
+        assert_eq!(view(&project).chosen_indexes(), [0, 1, 2]);
+        project.apply(Action::CheckShownSlash(Some(Reason::Merged), false));
+        assert_eq!(view(&project).chosen_indexes(), [1, 2]);
+
+        // Uncommitted work is never checked with others, only by itself.
+        project.apply(Action::CheckShownSlash(None, true));
+        assert_eq!(view(&project).chosen_indexes(), [0, 1, 2, 3]);
+        assert!(view(&project).all_shown_checked(None));
+        project.apply(Action::CheckShownSlash(Some(Reason::Unsaved), true));
+        assert_eq!(view(&project).chosen_indexes(), [0, 1, 2, 3]);
+        project.apply(Action::ToggleSlashItem(4));
+        assert_eq!(view(&project).chosen_indexes(), [0, 1, 2, 3, 4]);
+        // Unchecking all takes it too: the safe way.
+        project.apply(Action::CheckShownSlash(None, false));
+        assert!(view(&project).chosen_indexes().is_empty());
+        assert_eq!(view(&project).check_link(None), Some(false));
+        project.apply(Action::CheckShownSlash(Some(Reason::NoCommitsYet), true));
+        let mut view = project.slash.take().unwrap();
+
+        assert_eq!(
+            view.kept_groups(),
+            [
+                ("protected name", vec!["main", "release/1"]),
+                ("its worktree is locked", vec!["held"]),
+            ]
+        );
+        view.filter = "rel".to_owned();
+        assert_eq!(view.kept_groups(), [("protected name", vec!["release/1"])]);
+        assert!(view.shown_in(new).is_empty());
+        // Only uncommitted work shown: no link that could check nothing,
+        // but one that unchecks what was checked by hand.
+        view.filter = "wip".to_owned();
+        assert_eq!(view.check_link(None), None);
+        assert_eq!(view.check_link(Some(Reason::Unsaved)), None);
+        view.checked[4] = true;
+        assert_eq!(view.check_link(None), Some(true));
+        assert_eq!(view.check_link(Some(Reason::Unsaved)), Some(true));
     }
 
     /// Saved as before, when the id was a hex string.

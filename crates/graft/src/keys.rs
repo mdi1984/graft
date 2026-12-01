@@ -29,6 +29,7 @@ pub enum Command {
     StageAll,
     UnstageAll,
     DiscardFile,
+    SelectAllFiles,
     NextFile,
     PreviousFile,
     Commit,
@@ -125,7 +126,7 @@ use Command as C;
 use Scope::{FileStatus, General, Review};
 
 /// In the order of [`Command`].
-const COMMANDS: [Spec; 24] = [
+const COMMANDS: [Spec; 25] = [
     spec(C::Search, "search", "Search", General, ctrl(Key::K)),
     spec(
         C::NewTab,
@@ -257,6 +258,13 @@ const COMMANDS: [Spec; 24] = [
         plain(Key::Delete),
     ),
     spec(
+        C::SelectAllFiles,
+        "select-all-files",
+        "Select every file of the selected file's list",
+        FileStatus,
+        ctrl(Key::A),
+    ),
+    spec(
         C::NextFile,
         "next-file",
         "Next file",
@@ -339,6 +347,12 @@ impl Command {
     /// type text.
     fn while_typing(self) -> bool {
         matches!(self, Command::Commit | Command::SaveComment)
+    }
+
+    /// Left to a text field that has the keyboard, where the same keys
+    /// mean something (Ctrl+A selects its text).
+    fn yields_to_typing(self) -> bool {
+        matches!(self, Command::SelectAllFiles)
     }
 
     /// Holding the keys repeats only moving around, never an action.
@@ -500,7 +514,7 @@ impl Keymap {
     /// Ctrl or Alt (except F1, F2, …) never fire while a text field has the
     /// keyboard, and Space and Enter go to a button that has it.
     pub fn pressed(&self, ctx: &egui::Context, command: Command) -> bool {
-        if behind_dialog(ctx) {
+        if behind_dialog(ctx) || (command.yields_to_typing() && ctx.text_edit_focused()) {
             return false;
         }
         let repeat = command.repeats();
@@ -822,6 +836,48 @@ mod tests {
         assert!(consumed(&mut input, Command::StageFile), "a fresh press");
     }
 
+    /// Ctrl+A selects every file, except while a text field (the commit
+    /// message) has focus: there it selects the text.
+    #[test]
+    fn select_all_files_leaves_ctrl_a_to_a_text_field() {
+        let keys = Keymap::default();
+        let ctrl_a = || egui::RawInput {
+            events: vec![Event::Key {
+                key: Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Modifiers::NONE
+                },
+            }],
+            ..Default::default()
+        };
+        // Pressed with `typing` focused in the frame before, or not.
+        let fired = |typing: bool| {
+            let ctx = egui::Context::default();
+            let mut text = String::new();
+            // No renderer takes the fonts' textures here.
+            let done = |mut out: egui::FullOutput| out.textures_delta.clear();
+            done(ctx.run_ui(egui::RawInput::default(), |ui| {
+                let field = ui.text_edit_singleline(&mut text);
+                if typing {
+                    field.request_focus();
+                }
+            }));
+            let mut fired = false;
+            done(ctx.run_ui(ctrl_a(), |ui| {
+                fired = keys.pressed(ui.ctx(), Command::SelectAllFiles);
+                ui.text_edit_singleline(&mut text);
+            }));
+            fired
+        };
+        assert!(fired(false));
+        assert!(!fired(true));
+    }
+
     #[test]
     fn function_keys_are_recognised() {
         assert!(is_function_key(Key::F5) && is_function_key(Key::F12));
@@ -838,6 +894,16 @@ mod tests {
             keys.get(Command::Search),
             Command::Search.default_shortcut()
         );
+    }
+
+    /// Someone who gave Ctrl+A to Stage all before 1.1.0 keeps it: the new
+    /// Ctrl+A for selecting every file gives way.
+    #[test]
+    fn select_all_files_leaves_a_ctrl_a_the_user_took() {
+        let saved = BTreeMap::from([("stage-all".to_owned(), "Ctrl+A".to_owned())]);
+        let keys = Keymap::from_saved(&saved);
+        assert_eq!(keys.get(Command::StageAll), parse("Ctrl+A"));
+        assert_eq!(keys.get(Command::SelectAllFiles), None);
     }
 
     #[test]

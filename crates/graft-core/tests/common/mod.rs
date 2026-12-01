@@ -32,7 +32,20 @@ fn empty() -> &'static (PathBuf, PathBuf) {
 /// Run git in `dir` to build or inspect a fixture; panics with git's
 /// message when it fails. Returns stdout without trailing whitespace.
 pub fn sh(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = try_sh(dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+}
+
+/// Run git in `dir` like [`sh`], for a command that is meant to fail
+/// (a rebase that stops on a conflict).
+pub fn try_sh(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Ada")
@@ -45,14 +58,7 @@ pub fn sh(dir: &Path, args: &[&str]) -> String {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .output()
-        .expect("git runs");
-    assert!(
-        out.status.success(),
-        "git {args:?} in {} failed: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+        .expect("git runs")
 }
 
 /// Local settings that win over the user's global config for every git

@@ -93,6 +93,15 @@ fn keyboard(ui: &Ui, project: &Project, status: &WorktreeStatus, actions: &mut A
         let previous = current.map_or(0, |i| i.saturating_sub(1));
         actions.push(Action::SelectFile(rows[previous].0.clone()));
     }
+    if keys.pressed(ctx, Command::SelectAllFiles)
+        && let Some((key, list)) = current.map(|i| &rows[i])
+    {
+        actions.push(Action::SelectAllFiles {
+            list: *list,
+            key: key.clone(),
+            asked: project.selection(),
+        });
+    }
     if project.can_act().is_err() {
         return;
     }

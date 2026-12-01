@@ -50,6 +50,8 @@ pub enum AppAction {
     },
     /// Show whole files in diffs, or only the changes (an app setting).
     ToggleWholeFile,
+    /// Hide or show whitespace-only changes in diffs (an app setting).
+    ToggleIgnoreWhitespace,
     /// Review lists files under their folders, or flat (an app setting).
     ToggleReviewFolders,
     /// The New tag dialog's "Push to <remote>" was ticked or cleared; the

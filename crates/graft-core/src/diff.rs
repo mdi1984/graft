@@ -2,6 +2,7 @@
 //! (as bytes, so CRLF and odd encodings survive), and building patches from a
 //! selection of lines for staging, unstaging and discarding.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use anyhow::Result;
@@ -24,6 +25,18 @@ pub enum Source {
     Commit(Oid),
     /// A commit (a review's merge-base) → working tree.
     Base(Oid),
+}
+
+/// Whether a diff shows changes that only touch whitespace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Whitespace {
+    /// Every change, as git shows it by default.
+    #[default]
+    Show,
+    /// Lines that differ only in whitespace count as unchanged
+    /// (`git diff -w`). Such a diff cannot be staged line by line: its
+    /// unchanged lines come from the new side and miss the hidden changes.
+    Ignore,
 }
 
 impl Source {
@@ -177,6 +190,30 @@ fn renamed_from<'a>(source: &Source, old_path: Option<&'a str>) -> Option<&'a st
 /// Load the diff of one file; a renamed file's (`old_path`, see
 /// [`renamed_from`]) shows as a rename, with only the lines that changed.
 pub fn load(git: &Git, source: &Source, path: &str, old_path: Option<&str>) -> Result<FileDiff> {
+    load_with(git, source, path, old_path, Whitespace::Show)
+}
+
+/// [`load`], showing or hiding whitespace-only changes.
+pub fn load_with(
+    git: &Git,
+    source: &Source,
+    path: &str,
+    old_path: Option<&str>,
+    whitespace: Whitespace,
+) -> Result<FileDiff> {
+    load_lines(git, source, path, old_path, whitespace, None)
+}
+
+/// [`load_with`], with `context` unchanged lines around each change
+/// instead of git's default.
+fn load_lines(
+    git: &Git,
+    source: &Source,
+    path: &str,
+    old_path: Option<&str>,
+    whitespace: Whitespace,
+    context: Option<usize>,
+) -> Result<FileDiff> {
     let old_path = renamed_from(source, old_path);
     let mut args: Vec<String> = ["diff", "--no-color", "--no-ext-diff", "--histogram"]
         .iter()
@@ -196,6 +233,12 @@ pub fn load(git: &Git, source: &Source, path: &str, old_path: Option<&str>) -> R
     }
     if old_path.is_some() {
         args.push("-M".into());
+    }
+    if whitespace == Whitespace::Ignore {
+        args.push("--ignore-all-space".into());
+    }
+    if let Some(context) = context {
+        args.push(format!("--unified={context}"));
     }
     args.push("--".into());
     if *source == Source::Untracked {
@@ -298,10 +341,11 @@ pub fn load_expanded(
     source: &Source,
     path: &str,
     old_path: Option<&str>,
+    whitespace: Whitespace,
     reveal: impl Fn(u32, u32) -> bool,
     keep: impl Fn(u32, u32) -> bool,
 ) -> Result<(FileDiff, Option<Vec<Gap>>)> {
-    let mut diff = load(git, source, path, old_path)?;
+    let mut diff = load_with(git, source, path, old_path, whitespace)?;
     if diff.binary || diff.new_file || diff.deleted_file || diff.hunks.is_empty() {
         return Ok((diff, None));
     }
@@ -309,22 +353,99 @@ pub fn load_expanded(
     let Ok(Some(old)) = old_version(git, source, path, old_path) else {
         return Ok((diff, None));
     };
-    if !matches_old(&diff, &old) {
+    if !matches_old(&diff, &old, whitespace) {
         return Ok((diff, None));
     }
+    let shown = |d: &FileDiff| d.hunks.iter().map(|h| h.lines.len()).sum::<usize>();
+    let before = shown(&diff);
     let gaps = expand(&mut diff, &old, reveal, keep);
+    if whitespace == Whitespace::Ignore && shown(&diff) > before {
+        new_side_context(git, source, path, old_path, &old, &mut diff)?;
+    }
     Ok((diff, Some(gaps)))
 }
 
-/// Whether every old line the diff shows is in `old` at its number.
-fn matches_old(diff: &FileDiff, old: &[u8]) -> bool {
+/// With whitespace ignored, the unchanged lines [`expand`] filled in from
+/// the old version may differ from the new one in whitespace: show them as
+/// they are now, from a diff that holds every line. If the file changed
+/// between the two reads (the changes differ), `diff` stays as it is.
+fn new_side_context(
+    git: &Git,
+    source: &Source,
+    path: &str,
+    old_path: Option<&str>,
+    old: &[u8],
+    diff: &mut FileDiff,
+) -> Result<()> {
+    let lines = split_lines(old).count();
+    let added: usize = diff.hunks.iter().map(|h| h.new_count as usize).sum();
+    let whole = load_lines(
+        git,
+        source,
+        path,
+        old_path,
+        Whitespace::Ignore,
+        Some(lines + added + 1),
+    )?;
+    take_new_side(diff, &whole);
+    Ok(())
+}
+
+/// Give the unchanged lines of `diff` their text from `whole`, the same
+/// file's diff with every line, if both show the same changes; else leave
+/// `diff` alone (the file changed between the reads). Returns whether it
+/// took them.
+fn take_new_side(diff: &mut FileDiff, whole: &FileDiff) -> bool {
+    fn changes(d: &FileDiff) -> impl Iterator<Item = &Line> {
+        d.hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .filter(|l| l.is_change())
+    }
+    if !changes(diff).eq(changes(whole)) {
+        return false;
+    }
+    let now: HashMap<u32, &Line> = whole
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .filter(|l| l.kind != Kind::Removed)
+        .filter_map(|l| Some((l.new_no?, l)))
+        .collect();
+    for line in diff.hunks.iter_mut().flat_map(|h| &mut h.lines) {
+        if line.kind == Kind::Context
+            && let Some(new) = line.new_no.and_then(|n| now.get(&n))
+        {
+            line.content.clone_from(&new.content);
+            line.no_newline = new.no_newline;
+        }
+    }
+    true
+}
+
+/// Whether every old line the diff shows is in `old` at its number. With
+/// whitespace ignored, git shows unchanged lines as they are on the new
+/// side, so they need only match apart from whitespace.
+fn matches_old(diff: &FileDiff, old: &[u8], whitespace: Whitespace) -> bool {
     let old_lines: Vec<&[u8]> = split_lines(old).collect();
+    let same = |a: &[u8], b: &[u8]| match whitespace {
+        Whitespace::Show => a == b,
+        Whitespace::Ignore => {
+            let text = |l: &[u8]| -> Vec<u8> {
+                l.iter()
+                    .copied()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .collect()
+            };
+            text(a) == text(b)
+        }
+    };
     diff.hunks.iter().flat_map(|h| &h.lines).all(|line| {
         line.old_no.is_none_or(|n| {
             (n as usize)
                 .checked_sub(1)
                 .and_then(|i| old_lines.get(i))
-                .is_some_and(|l| *l == line.content.as_slice())
+                .is_some_and(|l| same(l, &line.content))
         })
     })
 }
@@ -939,6 +1060,33 @@ index 111..222 100644
             .collect()
     }
 
+    /// With whitespace hidden, filled-in lines take the new version's text
+    /// from a whole-file diff, but only if it shows the same changes: a
+    /// file edited between the two reads keeps the first read.
+    #[test]
+    fn filled_in_lines_take_the_new_side_only_from_the_same_changes() {
+        let whole = |five: &str| {
+            let text = format!(
+                "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n\
+                 @@ -1,12 +1,13 @@\n 1\n \t2\n 3\n 4\n-5\n+{five}\n 6\n 7\n 8\n\
+                 -9\n+nine\n+nine and a bit\n 10\n 11\n 12\n\\ No newline at end of file\n"
+            );
+            parse(text.as_bytes())
+        };
+        let line_two = |d: &FileDiff| {
+            let mut lines = d.hunks.iter().flat_map(|h| &h.lines);
+            lines.find(|l| l.new_no == Some(2)).unwrap().content.clone()
+        };
+        let mut d = parse(TWO_HUNKS);
+        expand(&mut d, OLD, |_, _| true, |_, _| false);
+        assert_eq!(line_two(&d), b"2");
+        // Edited in between: "five" became "five!".
+        assert!(!take_new_side(&mut d, &whole("five!")));
+        assert_eq!(line_two(&d), b"2");
+        assert!(take_new_side(&mut d, &whole("five")));
+        assert_eq!(line_two(&d), b"\t2");
+    }
+
     #[test]
     fn gaps_without_expanding() {
         let mut d = parse(TWO_HUNKS);
@@ -1031,12 +1179,16 @@ index 111..222 100644
     #[test]
     fn a_diff_that_does_not_match_the_old_file_is_not_expanded() {
         let d = parse(TWO_HUNKS);
-        assert!(matches_old(&d, OLD));
-        assert!(!matches_old(
-            &d,
-            b"1\n2\n3\n4\nFIVE\n6\n7\n8\n9\n10\n11\n12"
-        ));
-        assert!(!matches_old(&d, b"1\n2\n3"));
+        let (show, ignore) = (Whitespace::Show, Whitespace::Ignore);
+        assert!(matches_old(&d, OLD, show));
+        let other = b"1\n2\n3\n4\nFIVE\n6\n7\n8\n9\n10\n11\n12";
+        assert!(!matches_old(&d, other, show));
+        assert!(!matches_old(&d, other, ignore));
+        assert!(!matches_old(&d, b"1\n2\n3", show));
+        // With whitespace ignored, unchanged lines may differ in it.
+        let spaced = b"1\n2\n3\n 4\n5\t\n6\n7\n8\n9\n10\n11\n12";
+        assert!(!matches_old(&d, spaced, show));
+        assert!(matches_old(&d, spaced, ignore));
     }
 
     #[test]

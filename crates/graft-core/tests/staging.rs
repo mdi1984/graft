@@ -333,6 +333,7 @@ fn expanded_diffs_stage_unstage_and_discard() {
         &Source::Unstaged,
         "n.txt",
         None,
+        diff::Whitespace::Show,
         |_, _| false,
         |_, _| false,
     )
@@ -348,6 +349,7 @@ fn expanded_diffs_stage_unstage_and_discard() {
         &Source::Unstaged,
         "n.txt",
         None,
+        diff::Whitespace::Show,
         |_, _| true,
         |_, _| false,
     )
@@ -368,6 +370,7 @@ fn expanded_diffs_stage_unstage_and_discard() {
         &Source::Staged,
         "n.txt",
         None,
+        diff::Whitespace::Show,
         |_, _| true,
         |_, _| false,
     )
@@ -382,6 +385,7 @@ fn expanded_diffs_stage_unstage_and_discard() {
         &Source::Unstaged,
         "n.txt",
         None,
+        diff::Whitespace::Show,
         |_, _| true,
         |_, _| false,
     )
@@ -399,6 +403,7 @@ fn expanded_diffs_stage_unstage_and_discard() {
         &Source::Commit(id),
         "n.txt",
         None,
+        diff::Whitespace::Show,
         |_, _| false,
         |_, _| false,
     )
@@ -410,6 +415,7 @@ fn expanded_diffs_stage_unstage_and_discard() {
         &Source::Base(id),
         "n.txt",
         None,
+        diff::Whitespace::Show,
         |_, _| false,
         |_, _| false,
     )
@@ -421,6 +427,7 @@ fn expanded_diffs_stage_unstage_and_discard() {
         &Source::Untracked,
         "new.txt",
         None,
+        diff::Whitespace::Show,
         |_, _| false,
         |_, _| false,
     )
@@ -799,6 +806,7 @@ fn a_renamed_file_in_a_commit_shows_as_a_rename() {
         &Source::Commit(id),
         "b.txt",
         Some("a.txt"),
+        diff::Whitespace::Show,
         |_, _| true,
         |_, _| false,
     )
@@ -940,4 +948,48 @@ fn lines_after_a_last_line_without_newline_in_a_crlf_file() {
     assert!(err.to_string().contains("select those too"), "{err:#}");
     let worktree = std::fs::read(git.cwd().join("f")).unwrap();
     assert_eq!(worktree, b"a\r\nb\r\nc\r\n");
+}
+
+/// With whitespace ignored, a line that only got re-indented is no change,
+/// a real edit still is, and the unchanged lines can still be shown.
+#[test]
+fn ignoring_whitespace_hides_reindented_lines() {
+    let (_tmp, git) = repo();
+    let dir = git.cwd().to_path_buf();
+    let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+    std::fs::write(dir.join("b.txt"), lines.join("\n") + "\n").unwrap();
+    sh(&dir, &["add", "b.txt"]);
+    sh(&dir, &["commit", "-q", "-m", "b"]);
+    let mut edited = lines.clone();
+    edited[2] = "    line 3".to_owned();
+    edited[3] = "line 4\t".to_owned();
+    edited[20] = "LINE 21".to_owned();
+    std::fs::write(dir.join("b.txt"), edited.join("\r\n") + "\r\n").unwrap();
+
+    let shown = diff::load(&git, &Source::Unstaged, "b.txt", None).unwrap();
+    assert_eq!((shown.added(), shown.removed()), (3, 3));
+
+    let (d, gaps) = diff::load_expanded(
+        &git,
+        &Source::Unstaged,
+        "b.txt",
+        None,
+        diff::Whitespace::Ignore,
+        |_, _| true,
+        |_, _| false,
+    )
+    .unwrap();
+    assert_eq!((d.added(), d.removed()), (1, 1));
+    assert_eq!(d.hunks.len(), 1);
+    assert_eq!(gaps, Some(Vec::new()), "every unchanged line shows");
+    let all: usize = d.hunks.iter().map(|h| h.lines.len()).sum();
+    assert_eq!(all, 31, "30 lines, one of them old and new");
+    // Unchanged lines show as they are now, with their new whitespace.
+    let now = |n: u32| {
+        let line = d.hunks.iter().flat_map(|h| &h.lines);
+        let mut line = line.filter(|l| l.new_no == Some(n) && l.kind == diff::Kind::Context);
+        String::from_utf8_lossy(&line.next().unwrap().content).into_owned()
+    };
+    assert_eq!(now(3).trim_end_matches('\r'), "    line 3");
+    assert_eq!(now(4).trim_end_matches('\r'), "line 4\t");
 }

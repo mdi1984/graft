@@ -256,13 +256,17 @@ impl Operation {
 }
 
 /// The files and folders in a git dir that mark an operation in progress,
-/// checked in this order.
-pub(crate) const OPERATION_MARKERS: [(&str, Operation); 5] = [
+/// checked in this order. A cherry-pick or revert of several commits is
+/// still going on while its `sequencer/todo` is left, also after one
+/// stopped pick was committed by hand (the kind then comes from the todo,
+/// see [`crate::repo::in_progress`]).
+pub(crate) const OPERATION_MARKERS: [(&str, Operation); 6] = [
     ("rebase-merge", Operation::Rebase),
     ("rebase-apply", Operation::Rebase),
     ("MERGE_HEAD", Operation::Merge),
     ("CHERRY_PICK_HEAD", Operation::CherryPick),
     ("REVERT_HEAD", Operation::Revert),
+    ("sequencer/todo", Operation::CherryPick),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

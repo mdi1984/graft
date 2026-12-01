@@ -124,6 +124,14 @@ pub enum Action {
         key: FileKey,
         range: bool,
     },
+    /// Select every file of `list` (Ctrl+A), the list of the shown file
+    /// `key` in the worktree `asked`; nothing if another file or worktree
+    /// is shown by then.
+    SelectAllFiles {
+        list: graft_core::FileList,
+        key: FileKey,
+        asked: Selection,
+    },
     /// Toggle a changed line; with shift, select the range from the anchor.
     ClickLine {
         hunk: usize,
@@ -310,6 +318,9 @@ pub enum Action {
 
     /// Narrow the sidebar's lists and the stashes to this text.
     SetSidebarFilter(String),
+    /// Make the branch (local, or remote like `origin/main`) a favorite,
+    /// or stop it being one.
+    ToggleFavorite(String),
 
     // Slash
     /// Fetch, scan and show the Slash dialog.
@@ -318,8 +329,9 @@ pub enum Action {
     ToggleSlashItem(usize),
     /// Show only the Slash rows that match this text.
     SetSlashFilter(String),
-    /// Check (true) or uncheck every Slash row the filter shows.
-    CheckShownSlash(bool),
+    /// Check (true) or uncheck every Slash row the filter shows, or only
+    /// those of one group (reason).
+    CheckShownSlash(Option<graft_core::slash::Reason>, bool),
     /// Slash the rows that are checked and shown: their indexes as the
     /// user saw them, so a change made meanwhile refuses instead.
     RunSlash(Vec<usize>),
@@ -423,6 +435,9 @@ pub struct RepoMemory {
     pub slashed: Vec<SlashedBranch>,
     /// The sidebar filter, as typed.
     pub sidebar_filter: String,
+    /// Favorite branches (local, or remote like `origin/main`), in the
+    /// order they were added. Review's base picker lists them first.
+    pub favorites: Vec<String>,
 }
 
 impl RepoMemory {
@@ -650,6 +665,36 @@ impl Project {
         filter::ListFilter::new(&self.memory.sidebar_filter)
     }
 
+    /// Whether the branch `name` (local, or remote like `origin/main`) is
+    /// a favorite.
+    pub fn is_favorite(&self, name: &str) -> bool {
+        self.memory.favorites.iter().any(|f| f == name)
+    }
+
+    fn toggle_favorite(&mut self, name: String) {
+        let favorites = &mut self.memory.favorites;
+        match favorites.iter().position(|f| *f == name) {
+            Some(i) => {
+                favorites.remove(i);
+            }
+            None => favorites.push(name),
+        }
+    }
+
+    /// Branch `names` with the favorites first, each part in the order
+    /// given, and whether each is a favorite.
+    pub fn favorites_first<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(&'a str, bool)> {
+        let (mut favorites, rest): (Vec<_>, Vec<_>) = names
+            .into_iter()
+            .map(|name| (name, self.is_favorite(name)))
+            .partition(|(_, favorite)| *favorite);
+        favorites.extend(rest);
+        favorites
+    }
+
     fn set_sidebar_filter(&mut self, text: String) {
         self.memory.sidebar_filter = text;
         // The STASHES count follows the filter, so it needs the list.
@@ -665,7 +710,8 @@ impl Project {
 
     /// Take on changed app settings.
     pub fn set_settings(&mut self, settings: &Settings) {
-        let reload = settings.whole_file != self.settings.whole_file;
+        let reload = settings.whole_file != self.settings.whole_file
+            || settings.ignore_whitespace != self.settings.ignore_whitespace;
         self.settings = settings.clone();
         if reload {
             self.reload_diffs();
@@ -1030,7 +1076,7 @@ impl Project {
         self.next_question();
     }
 
-    pub(super) fn selection(&self) -> Selection {
+    pub fn selection(&self) -> Selection {
         Selection {
             worktree: self.nav.worktree.clone(),
             branch: Some(self.worktree().and_then(|wt| wt.branch.clone())),
@@ -1040,9 +1086,7 @@ impl Project {
     /// Whether the same worktree and branch are selected as when `asked`;
     /// if not, says so and nothing should run.
     pub(super) fn still_selected(&mut self, asked: &Selection) -> bool {
-        let now = self.selection();
-        let same = graft_core::paths::same_path(&now.worktree, &asked.worktree)
-            && (asked.branch.is_none() || now.branch == asked.branch);
+        let same = self.is_selected(asked);
         if !same {
             self.notices.push(
                 "Nothing was done: the selected worktree or its branch changed while \
@@ -1051,6 +1095,13 @@ impl Project {
             );
         }
         same
+    }
+
+    /// Whether the same worktree and branch are selected as when `asked`.
+    fn is_selected(&self, asked: &Selection) -> bool {
+        let now = self.selection();
+        graft_core::paths::same_path(&now.worktree, &asked.worktree)
+            && (asked.branch.is_none() || now.branch == asked.branch)
     }
 
     pub fn apply(&mut self, action: Action) {
@@ -1070,6 +1121,11 @@ impl Project {
 
             Action::SelectFile(key) => self.select_file(key),
             Action::PickFile { list, key, range } => self.pick_file(list, key, range),
+            Action::SelectAllFiles { list, key, asked } => {
+                if self.is_selected(&asked) {
+                    self.select_all_files(list, &key);
+                }
+            }
             Action::ClickLine { hunk, line, shift } => self.click_line(hunk, line, shift),
             Action::DragLine { hunk, line } => self.drag_line(hunk, line),
             Action::ClearLines => self.clear_lines(),
@@ -1171,7 +1227,8 @@ impl Project {
             Action::ToggleSlashItem(i) => self.toggle_slash_item(i),
             Action::SetSlashFilter(filter) => self.set_slash_filter(filter),
             Action::SetSidebarFilter(filter) => self.set_sidebar_filter(filter),
-            Action::CheckShownSlash(on) => self.check_shown_slash(on),
+            Action::ToggleFavorite(name) => self.toggle_favorite(name),
+            Action::CheckShownSlash(reason, on) => self.check_shown_slash(reason, on),
             Action::RunSlash(seen) => self.run_slash(seen),
             Action::RestoreSlashed(i) => self.restore_slashed(i),
 
@@ -1477,5 +1534,42 @@ mod tests {
         assert_eq!(project.confirm().unwrap().title, "Force push?");
         project.apply(Action::ConfirmNo);
         assert!(project.confirm().is_none());
+    }
+
+    /// Favorites come first in the order given, the rest after them;
+    /// toggling twice takes a branch out again.
+    #[test]
+    fn favorites_come_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::testing::git(root, &["init", "-q", "-b", "main"]);
+        crate::testing::git(root, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let mut project = crate::testing::open(root);
+        let names = ["a", "main", "origin/main", "z"];
+        let firsts = |p: &Project| p.favorites_first(names);
+        assert_eq!(
+            firsts(&project),
+            [
+                ("a", false),
+                ("main", false),
+                ("origin/main", false),
+                ("z", false)
+            ]
+        );
+        project.apply(Action::ToggleFavorite("z".to_owned()));
+        project.apply(Action::ToggleFavorite("main".to_owned()));
+        assert!(project.is_favorite("z") && !project.is_favorite("a"));
+        assert_eq!(project.memory().favorites, ["z", "main"]);
+        assert_eq!(
+            firsts(&project),
+            [
+                ("main", true),
+                ("z", true),
+                ("a", false),
+                ("origin/main", false)
+            ]
+        );
+        project.apply(Action::ToggleFavorite("z".to_owned()));
+        assert_eq!(project.memory().favorites, ["main"]);
     }
 }

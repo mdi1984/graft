@@ -58,6 +58,8 @@ struct Persisted {
     slashed: HashMap<PathBuf, Vec<SlashedBranch>>,
     /// The sidebar filter per repository root, when one is typed.
     sidebar_filters: HashMap<PathBuf, String>,
+    /// Favorite branches per repository root, when there are any.
+    favorite_branches: HashMap<PathBuf, Vec<String>>,
     settings: Settings,
 }
 
@@ -79,6 +81,10 @@ impl Persisted {
                 .or_default()
                 .sidebar_filter = filter;
         }
+        for (root, favorites) in std::mem::take(&mut self.favorite_branches) {
+            let key = memories.keys().find(|k| same_path(k, &root)).cloned();
+            memories.entry(key.unwrap_or(root)).or_default().favorites = favorites;
+        }
         memories
     }
 
@@ -92,7 +98,11 @@ impl Persisted {
                 self.slashed.insert(root.clone(), memory.slashed);
             }
             if !memory.sidebar_filter.is_empty() {
-                self.sidebar_filters.insert(root, memory.sidebar_filter);
+                self.sidebar_filters
+                    .insert(root.clone(), memory.sidebar_filter);
+            }
+            if !memory.favorites.is_empty() {
+                self.favorite_branches.insert(root, memory.favorites);
             }
         }
     }
@@ -1167,6 +1177,10 @@ impl GraftApp {
                     return;
                 }
                 AppAction::ToggleWholeFile => self.toggle_whole_file(),
+                AppAction::ToggleIgnoreWhitespace => {
+                    let ignore = !self.settings.ignore_whitespace;
+                    self.change_settings(|s| s.ignore_whitespace = ignore);
+                }
                 AppAction::ToggleReviewFolders => {
                     let folders = !self.settings.review_folders;
                     self.change_settings(|s| s.review_folders = folders);
@@ -1448,6 +1462,29 @@ mod tests {
         assert_eq!(
             take_memory(&mut memories, Path::new("repo-a")).sidebar_filter,
             "feature/"
+        );
+        assert!(!memories.contains_key(Path::new("repo-b")));
+    }
+
+    /// Favorite branches are saved per repository and come back after a
+    /// restart, in the order they were added.
+    #[test]
+    fn favorite_branches_survive_a_restart() {
+        let mut saved = Persisted::default();
+        let memory = |favorites: &[&str]| RepoMemory {
+            favorites: favorites.iter().map(|f| f.to_string()).collect(),
+            ..RepoMemory::default()
+        };
+        saved.set_memories([
+            (PathBuf::from("repo-a"), memory(&["main", "origin/release"])),
+            (PathBuf::from("repo-b"), memory(&[])),
+        ]);
+        let text = serde_json::to_string(&saved).unwrap();
+        let mut loaded: Persisted = serde_json::from_str(&text).unwrap();
+        let mut memories = loaded.memories();
+        assert_eq!(
+            take_memory(&mut memories, Path::new("repo-a")).favorites,
+            ["main", "origin/release"]
         );
         assert!(!memories.contains_key(Path::new("repo-b")));
     }
