@@ -642,20 +642,16 @@ impl Project {
     /// Select every file of `list`, if the shown file is one of them; it
     /// stays shown, and Shift+click starts from it. Not in Conflicts,
     /// where files are picked one at a time.
-    pub(super) fn select_all_files(&mut self, list: FileList) {
+    pub(super) fn select_all_files(&mut self, list: FileList, key: &FileKey) {
         if list == FileList::Conflicts {
             return;
         }
         let rows = self.list_keys(list);
-        let Some(shown) = self
-            .diff_view
-            .as_ref()
-            .map(|v| v.key.clone())
-            .filter(|key| rows.contains(key))
-        else {
+        let shown = self.diff_view.as_ref().map(|v| &v.key);
+        if shown != Some(key) || !rows.contains(key) {
             return;
-        };
-        self.file_picks = FilePicks::kept(list, rows, shown);
+        }
+        self.file_picks = FilePicks::kept(list, rows, key.clone());
     }
 
     /// Whether `key` of `list` shows as selected besides the shown file.
@@ -954,6 +950,7 @@ impl Project {
     /// Dragging over lines selects everything from where the drag started.
     pub(super) fn drag_line(&mut self, hunk: usize, line: usize) {
         if let Some(view) = &mut self.diff_view
+            && view.line_staging().is_some()
             && let Some(anchor) = view.anchor
         {
             view.select_range(anchor, (hunk, line));
@@ -1854,26 +1851,33 @@ mod tests {
         };
         let shown = |p: &Project| p.diff_view.as_ref().unwrap().key.path.clone();
 
-        // Nothing shown: nothing to go by.
-        project.apply(Action::SelectAllFiles(FileList::Unstaged));
+        let all_of = |list, key: &FileKey| Action::SelectAllFiles {
+            list,
+            key: key.clone(),
+        };
+        let b = unstaged("b.txt");
+        // Nothing shown, or another file shown by then: nothing changes.
+        project.apply(all_of(FileList::Unstaged, &b));
+        assert_eq!(picked(&project), None);
+        project.apply(Action::SelectFile(unstaged("a.txt")));
+        project.apply(all_of(FileList::Unstaged, &b));
         assert_eq!(picked(&project), None);
 
-        project.apply(Action::SelectFile(unstaged("b.txt")));
-        project.apply(Action::SelectAllFiles(FileList::Unstaged));
+        project.apply(Action::SelectFile(b.clone()));
+        project.apply(all_of(FileList::Unstaged, &b));
         let all = ["a.txt", "b.txt", "c.txt", "new.txt"];
         assert_eq!(
             picked(&project),
             Some((FileList::Unstaged, all.map(String::from).to_vec()))
         );
         assert_eq!(shown(&project), "b.txt");
-        let b = unstaged("b.txt");
         let Some(Action::StageFiles(paths)) = project.toggle_files(FileList::Unstaged, &b) else {
             panic!("stages");
         };
         assert_eq!(paths, all);
 
         // A list the shown file is not in: nothing changes.
-        project.apply(Action::SelectAllFiles(FileList::Staged));
+        project.apply(all_of(FileList::Staged, &b));
         assert_eq!(picked(&project).unwrap().0, FileList::Unstaged);
 
         // From a staged file: every staged file.
@@ -1881,8 +1885,8 @@ mod tests {
             source: Source::Staged,
             ..unstaged("s.txt")
         };
-        project.apply(Action::SelectFile(s));
-        project.apply(Action::SelectAllFiles(FileList::Staged));
+        project.apply(Action::SelectFile(s.clone()));
+        project.apply(all_of(FileList::Staged, &s));
         let staged = ["s.txt", "t.txt"].map(String::from).to_vec();
         assert_eq!(picked(&project), Some((FileList::Staged, staged)));
         assert_eq!(shown(&project), "s.txt");
@@ -1948,6 +1952,39 @@ mod tests {
             changed(p) == Some((2, Whitespace::Show))
         });
         assert!(project.diff_view.as_ref().unwrap().line_staging().is_some());
+    }
+
+    /// A file whose only change is whitespace shows no lines while
+    /// whitespace is hidden, and can still be staged as a whole.
+    #[test]
+    fn a_whitespace_only_file_still_stages_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("f.txt"), "a\nb\n").unwrap();
+        git(root, &["add", "f.txt"]);
+        git(root, &["commit", "-q", "-m", "first"]);
+        std::fs::write(root.join("f.txt"), "a\n\tb\n").unwrap();
+        let mut project = open(root);
+        let mut settings = project.settings().clone();
+        settings.ignore_whitespace = true;
+        project.set_settings(&settings);
+        project.apply(Action::SelectFile(unstaged("f.txt")));
+        wait(&mut project, "the diff never came", |p| {
+            p.diff_view
+                .as_ref()
+                .is_some_and(|v| v.whitespace == Whitespace::Ignore && v.diff.as_ref().is_some())
+        });
+        let view = project.diff_view.as_ref().unwrap();
+        assert!(view.diff.as_ref().unwrap().hunks.is_empty());
+        assert_eq!(view.line_staging(), None);
+        assert_eq!(view.staging, Some(Staging::Unstaged));
+
+        project.apply(Action::StageFiles(vec!["f.txt".to_owned()]));
+        wait(&mut project, "the file was never staged", |p| {
+            p.list_keys(FileList::Staged).len() == 1 && p.list_keys(FileList::Unstaged).is_empty()
+        });
     }
 
     #[test]

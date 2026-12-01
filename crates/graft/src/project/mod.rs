@@ -124,8 +124,12 @@ pub enum Action {
         key: FileKey,
         range: bool,
     },
-    /// Select every file of `list` (Ctrl+A), the list of the shown file.
-    SelectAllFiles(graft_core::FileList),
+    /// Select every file of `list` (Ctrl+A), the list of the shown file
+    /// `key`; nothing if another file is shown by then.
+    SelectAllFiles {
+        list: graft_core::FileList,
+        key: FileKey,
+    },
     /// Toggle a changed line; with shift, select the range from the anchor.
     ClickLine {
         hunk: usize,
@@ -1110,7 +1114,7 @@ impl Project {
 
             Action::SelectFile(key) => self.select_file(key),
             Action::PickFile { list, key, range } => self.pick_file(list, key, range),
-            Action::SelectAllFiles(list) => self.select_all_files(list),
+            Action::SelectAllFiles { list, key } => self.select_all_files(list, &key),
             Action::ClickLine { hunk, line, shift } => self.click_line(hunk, line, shift),
             Action::DragLine { hunk, line } => self.drag_line(hunk, line),
             Action::ClearLines => self.clear_lines(),

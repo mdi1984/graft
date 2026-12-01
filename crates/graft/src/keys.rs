@@ -836,6 +836,48 @@ mod tests {
         assert!(consumed(&mut input, Command::StageFile), "a fresh press");
     }
 
+    /// Ctrl+A selects every file, except while a text field (the commit
+    /// message) has focus: there it selects the text.
+    #[test]
+    fn select_all_files_leaves_ctrl_a_to_a_text_field() {
+        let keys = Keymap::default();
+        let ctrl_a = || egui::RawInput {
+            events: vec![Event::Key {
+                key: Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    command: true,
+                    ..Modifiers::NONE
+                },
+            }],
+            ..Default::default()
+        };
+        // Pressed with `typing` focused in the frame before, or not.
+        let fired = |typing: bool| {
+            let ctx = egui::Context::default();
+            let mut text = String::new();
+            // No renderer takes the fonts' textures here.
+            let done = |mut out: egui::FullOutput| out.textures_delta.clear();
+            done(ctx.run_ui(egui::RawInput::default(), |ui| {
+                let field = ui.text_edit_singleline(&mut text);
+                if typing {
+                    field.request_focus();
+                }
+            }));
+            let mut fired = false;
+            done(ctx.run_ui(ctrl_a(), |ui| {
+                fired = keys.pressed(ui.ctx(), Command::SelectAllFiles);
+                ui.text_edit_singleline(&mut text);
+            }));
+            fired
+        };
+        assert!(fired(false));
+        assert!(!fired(true));
+    }
+
     #[test]
     fn function_keys_are_recognised() {
         assert!(is_function_key(Key::F5) && is_function_key(Key::F12));

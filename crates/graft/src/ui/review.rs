@@ -621,7 +621,7 @@ fn file_header(
                     }
                     if let Some(view) = project.diff(DiffOwner::Review) {
                         diff_view::whole_file_button(ui, view, project.settings(), actions);
-                        diff_view::whitespace_button(ui, view, actions);
+                        diff_view::whitespace_button(ui, view, project.settings(), actions);
                     }
                 });
             });

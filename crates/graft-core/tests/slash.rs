@@ -511,11 +511,7 @@ fn a_branch_being_rebased_is_kept() {
     sh(&main, &["switch", "-q", "fix"]);
     for dir in [&main, &feat] {
         commit(dir, "a.txt", "mine\n");
-        let rebase = std::process::Command::new("git")
-            .args(["rebase", "main"])
-            .current_dir(dir)
-            .output()
-            .unwrap();
+        let rebase = common::try_sh(dir, &["rebase", "main"]);
         assert!(!rebase.status.success(), "the rebase must stop");
     }
 
@@ -590,11 +586,7 @@ fn uncommitted_work_goes_only_as_it_was_seen() {
     let rebasing = &folders[2];
     commit(rebasing, "a.txt", "rebasing\n");
     commit(&main, "a.txt", "main moved\n");
-    let rebase = std::process::Command::new("git")
-        .args(["rebase", "main"])
-        .current_dir(rebasing)
-        .output()
-        .unwrap();
+    let rebase = common::try_sh(rebasing, &["rebase", "main"]);
     assert!(!rebase.status.success(), "the rebase must stop");
 
     let snap = snapshot::load(&git).unwrap();
@@ -634,4 +626,74 @@ fn uncommitted_work_goes_only_as_it_was_seen() {
     let after = snapshot::load(&git).unwrap();
     assert!(after.branch("busy").is_some());
     assert!(after.branch("dirty").is_none() && after.branch("rebasing").is_none());
+}
+
+/// Changes after the scan that leave every file's size and time alone
+/// still keep the worktree: another branch checked out, other content
+/// staged, work in a repository inside the worktree, and (in a clean
+/// worktree) a merge that was started.
+#[test]
+fn quiet_changes_after_the_scan_keep_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let git = common::git(&main);
+    let names = ["switched", "restaged", "nested", "merging"];
+    let mut folders = Vec::new();
+    for name in names {
+        let folder = tmp.path().join(name);
+        let start = Start::NewBranch {
+            name: name.into(),
+            base: "main".into(),
+        };
+        worktree::add(&git, &folder, &start).unwrap();
+        commit(&folder, &format!("{name}.txt"), "mine\n");
+        sh(&main, &["merge", "-q", "--no-edit", name]);
+        folders.push(folder);
+    }
+    let [switched, restaged, nested, merging] = &folders[..] else {
+        unreachable!()
+    };
+    std::fs::write(switched.join("new.txt"), "new\n").unwrap();
+    // a.txt: one version staged, another in the folder.
+    std::fs::write(restaged.join("a.txt"), "staged\n").unwrap();
+    sh(restaged, &["add", "a.txt"]);
+    std::fs::write(restaged.join("a.txt"), "in the folder\n").unwrap();
+    let inner = common::init(&nested.join("inner"));
+    std::fs::write(inner.join("notes.txt"), "1\n").unwrap();
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let chosen: Vec<_> = names
+        .map(|name| {
+            plan.candidates
+                .iter()
+                .find(|c| c.branch.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("{name}: {plan:?}"))
+                .clone()
+        })
+        .into();
+    assert_eq!(chosen[3].reason, Reason::Merged, "clean at the scan");
+
+    sh(switched, &["switch", "-q", "-c", "other"]);
+    let other = tmp.path().join("other.txt");
+    std::fs::write(&other, "other\n").unwrap();
+    let blob = sh(restaged, &["hash-object", "-w", other.to_str().unwrap()]);
+    let entry = format!("100644,{blob},a.txt");
+    sh(restaged, &["update-index", "--cacheinfo", &entry]);
+    std::fs::write(inner.join("notes.txt"), "longer\n").unwrap();
+    // A merge that changes no file: the folder stays clean.
+    let tree = sh(merging, &["rev-parse", "HEAD^{tree}"]);
+    let empty = sh(
+        merging,
+        &["commit-tree", &tree, "-p", "HEAD", "-m", "empty"],
+    );
+    sh(merging, &["merge", "-q", "--no-ff", "--no-commit", &empty]);
+
+    let outcome = slash::execute(&git, &chosen, &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 4, "{:?}", outcome.errors);
+    assert!(outcome.slashed.is_empty());
+    assert!(folders.iter().all(|f| f.exists()));
+    let after = snapshot::load(&git).unwrap();
+    assert!(names.iter().all(|name| after.branch(name).is_some()));
 }

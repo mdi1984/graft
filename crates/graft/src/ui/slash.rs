@@ -94,7 +94,7 @@ fn plan_ui(
         .filter(|(_, s)| view.shows(Some(&s.branch), None))
         .collect();
     if !plan.candidates.is_empty() || !plan.kept.is_empty() || !slashed.is_empty() {
-        filter_row(ui, view, !shown.is_empty(), actions);
+        filter_row(ui, view, view.can_check_shown(None), actions);
     }
 
     ScrollArea::vertical()

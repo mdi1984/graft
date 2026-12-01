@@ -247,7 +247,7 @@ const SECTIONS: [Section; 14] = [
     Section {
         page: Page::Diffs,
         title: "Diffs",
-        words: "wrap long lines whole files context",
+        words: "wrap long lines whole files context ignore whitespace spaces tabs indentation",
         show: diffs_section,
     },
     Section {

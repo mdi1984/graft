@@ -8,6 +8,13 @@ use crate::model::{Change, EntryKind, StatusEntry, WorktreeStatus};
 
 /// Read the status of the worktree `git` points at.
 pub fn load(git: &Git) -> Result<WorktreeStatus> {
+    Ok(parse(&porcelain(git)?))
+}
+
+/// git's own status output for the worktree `git` points at (see
+/// [`parse`]): it also names the checked-out branch and the staged
+/// content of each file.
+pub fn porcelain(git: &Git) -> Result<Vec<u8>> {
     let out = git.run([
         "status",
         "--porcelain=v2",
@@ -18,10 +25,10 @@ pub fn load(git: &Git) -> Result<WorktreeStatus> {
         "--renames",
         "-z",
     ])?;
-    Ok(parse(&out.stdout))
+    Ok(out.stdout)
 }
 
-fn parse(bytes: &[u8]) -> WorktreeStatus {
+pub fn parse(bytes: &[u8]) -> WorktreeStatus {
     let mut status = WorktreeStatus::default();
     let mut fields = bytes.split(|&b| b == 0).filter(|f| !f.is_empty());
     while let Some(record) = fields.next() {

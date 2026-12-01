@@ -102,6 +102,12 @@ impl SlashView {
             .collect()
     }
 
+    /// Whether a link to check the shown rows (all, or the group `reason`)
+    /// has something to check.
+    pub fn can_check_shown(&self, reason: Option<Reason>) -> bool {
+        !self.shown_in(reason).is_empty()
+    }
+
     /// Whether every shown candidate (of the group `reason`, or of all)
     /// is checked, and at least one shows: then the link unchecks them.
     pub fn all_shown_checked(&self, reason: Option<Reason>) -> bool {
@@ -211,12 +217,24 @@ impl Project {
 
     /// Check (or uncheck) every shown candidate, or those of one group
     /// (`reason`); hidden ones keep theirs.
+    /// Check the shown rows (all, or the group `reason`), or uncheck them.
+    /// Unchecking also takes the rows only checked one by one: it is the
+    /// safe way.
     pub(super) fn check_shown_slash(&mut self, reason: Option<Reason>, on: bool) {
         let Some(view) = &mut self.slash else { return };
         if view.running {
             return;
         }
-        for i in view.shown_in(reason) {
+        let rows = if on {
+            view.shown_in(reason)
+        } else {
+            view.shown()
+                .into_iter()
+                .filter(|(_, c)| reason.is_none_or(|r| c.reason == r))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        for i in rows {
             if let Some(check) = view.checked.get_mut(i) {
                 *check = on;
             }
@@ -534,7 +552,7 @@ mod tests {
             ],
             kept: vec![
                 kept("main", "protected name"),
-                kept("wip", "its worktree has uncommitted changes"),
+                kept("held", "its worktree is locked"),
                 kept("release/1", "protected name"),
             ],
             ..Default::default()
@@ -570,9 +588,10 @@ mod tests {
         assert_eq!(view(&project).chosen_indexes(), [0, 1, 2, 3]);
         project.apply(Action::ToggleSlashItem(4));
         assert_eq!(view(&project).chosen_indexes(), [0, 1, 2, 3, 4]);
+        // Unchecking all takes it too: the safe way.
         project.apply(Action::CheckShownSlash(None, false));
-        assert_eq!(view(&project).chosen_indexes(), [4]);
-        project.apply(Action::ToggleSlashItem(4));
+        assert!(view(&project).chosen_indexes().is_empty());
+        assert!(view(&project).can_check_shown(None));
         project.apply(Action::CheckShownSlash(Some(Reason::NoCommitsYet), true));
         let mut view = project.slash.take().unwrap();
 
@@ -580,12 +599,15 @@ mod tests {
             view.kept_groups(),
             [
                 ("protected name", vec!["main", "release/1"]),
-                ("its worktree has uncommitted changes", vec!["wip"]),
+                ("its worktree is locked", vec!["held"]),
             ]
         );
         view.filter = "rel".to_owned();
         assert_eq!(view.kept_groups(), [("protected name", vec!["release/1"])]);
         assert!(view.shown_in(new).is_empty());
+        // Only uncommitted work shown: no link that could check nothing.
+        view.filter = "wip".to_owned();
+        assert!(!view.can_check_shown(None));
     }
 
     /// Saved as before, when the id was a hex string.

@@ -18,7 +18,8 @@ use anyhow::{Result, anyhow, bail};
 use crate::cli::{Git, Progress};
 use crate::jobs::CancelToken;
 use crate::model::{
-    Branch, DEFAULT_BRANCHES, Oid, RepoSnapshot, Upstream, Worktree, branch_name, local_ref,
+    Branch, DEFAULT_BRANCHES, EntryKind, InProgress, Oid, RepoSnapshot, Upstream, Worktree,
+    branch_name, local_ref,
 };
 use crate::paths::{display, folder_name, glob_match, pattern_list};
 use crate::{refs, remote, repo, snapshot, status, worktree};
@@ -267,12 +268,11 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
             Some(wt) => Some(wt),
             None => None,
         };
+        // What the dialog says it loses and what Slash checks again before
+        // removing come from one read.
         let unsaved = match worktree.filter(|wt| wt.in_progress.is_some() || wt.is_dirty()) {
             Some(wt) => match unsaved_state(git, &wt.path) {
-                Ok(state) => Some(Unsaved {
-                    what: unsaved_what(wt),
-                    state,
-                }),
+                Ok(unsaved) => Some(unsaved).filter(|u| !u.what.is_empty()),
                 Err(_) => {
                     out.kept
                         .push(keep("the status of its worktree could not be read"));
@@ -384,12 +384,21 @@ pub fn execute(
             // Uncommitted work goes only as the user saw it: anything
             // changed since (an agent still working there) keeps it.
             _ => match &c.unsaved {
-                Some(unsaved) if unsaved_state(git, path).ok() != Some(unsaved.state.clone()) => {
+                Some(unsaved)
+                    if unsaved_state(git, path).ok().map(|now| now.state)
+                        != Some(unsaved.state.clone()) =>
+                {
                     Err(anyhow!(
-                        "it changed since the scan, so it was kept with its branch. Check it and slash again."
+                        "it changed since the scan, so it was kept with its branch. \
+                         Close Slash and open it again to see it as it is now."
                     ))
                 }
                 Some(_) => worktree::remove(git, path, true),
+                // git refuses to remove a changed worktree, not one where a
+                // merge or rebase started since the scan.
+                None if repo::in_progress(path).is_some() => Err(anyhow!(
+                    "a merge or rebase started there since the scan, so it was kept with its branch."
+                )),
                 None => worktree::remove(git, path, false),
             },
         };
@@ -450,14 +459,15 @@ pub fn execute(
     outcome
 }
 
-/// What removing `wt` would lose, for the dialog.
-fn unsaved_what(wt: &Worktree) -> String {
-    let changes = match wt.dirty() {
+/// What removing a worktree with `changed` files and `op` in progress
+/// would lose, for the dialog.
+fn unsaved_what(changed: usize, op: Option<&InProgress>) -> String {
+    let changes = match changed {
         0 => None,
         1 => Some("1 file with uncommitted changes".to_owned()),
         n => Some(format!("{n} files with uncommitted changes")),
     };
-    let unfinished = wt.in_progress.as_ref().map(|op| {
+    let unfinished = op.map(|op| {
         let what = match op.kind {
             crate::model::Operation::Merge => "merge",
             crate::model::Operation::Rebase => "rebase",
@@ -474,25 +484,44 @@ fn unsaved_what(wt: &Worktree) -> String {
     }
 }
 
-/// The uncommitted work in the worktree at `path`, to tell whether it
-/// changed: its commit, any merge or rebase in progress, its status (every
-/// changed, new and conflicted file) and each such file's size and time of
-/// last change. Ahead and behind are left out: a fetch changes them, not
-/// the work.
-fn unsaved_state(git: &Git, path: &Path) -> Result<String> {
+/// The uncommitted work in the worktree at `path`: what removing it would
+/// lose, and its state, to tell whether it changed. The state is any merge
+/// or rebase in progress, git's status (the branch and commit, every
+/// changed, new and conflicted file, and what is staged of each) and each
+/// such file's size, time of last change and link target. A repository
+/// inside the worktree (git lists it as one folder) adds its own state.
+/// Ahead and behind are left out: a fetch changes them, not the work.
+fn unsaved_state(git: &Git, path: &Path) -> Result<Unsaved> {
     let at = git.at(path);
-    let mut status = status::load(&at)?;
-    (status.ahead, status.behind) = (0, 0);
-    let head = at.rev("HEAD")?;
+    let raw = status::porcelain(&at)?;
+    let status = status::parse(&raw);
     let op = repo::in_progress(at.cwd());
-    let mut state = format!("{head:?}\n{op:?}\n{status:?}");
-    for entry in &status.entries {
-        let file = std::fs::metadata(at.cwd().join(&entry.path))
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()));
-        state.push_str(&format!("\n{} {file:?}", entry.path));
+    let mut state = format!("{op:?}");
+    for record in raw.split(|&b| b == 0) {
+        if !record.starts_with(b"# branch.ab ") {
+            state.push('\n');
+            state.push_str(&String::from_utf8_lossy(record));
+        }
     }
-    Ok(state)
+    for entry in &status.entries {
+        let file = at.cwd().join(&entry.path);
+        let meta = std::fs::symlink_metadata(&file).ok().map(|m| {
+            let link = m.is_symlink().then(|| std::fs::read_link(&file).ok());
+            (m.len(), m.modified().ok(), link)
+        });
+        state.push_str(&format!("\n{} {meta:?}", entry.path));
+        if entry.kind == EntryKind::Untracked
+            && entry.path.ends_with('/')
+            && file.join(".git").exists()
+        {
+            state.push('\n');
+            state.push_str(&unsaved_state(git, &file)?.state);
+        }
+    }
+    Ok(Unsaved {
+        what: unsaved_what(status.entries.len(), op.as_ref()),
+        state,
+    })
 }
 
 /// Whether `branch` no longer points at `target`, the commit the scan saw

@@ -452,6 +452,14 @@ pub fn body(
         return;
     }
     if let Some(moved) = diff.moved_unchanged() {
+        // "Content unchanged" is not known while whitespace is hidden.
+        let moved = match &diff.renamed_from {
+            Some(old) if view.whitespace == Whitespace::Ignore => format!(
+                "Moved from {old}. Anything else that changed is only whitespace, \
+                 which is hidden. Show whitespace to see every change."
+            ),
+            _ => moved,
+        };
         empty_state(ui, "Moved", &moved);
         return;
     }
@@ -815,7 +823,7 @@ fn header(ui: &mut Ui, view: &DiffView, can: &Can, settings: &Settings, actions:
                         }
                     }
                     whole_file_button(ui, view, settings, actions);
-                    whitespace_button(ui, view, actions);
+                    whitespace_button(ui, view, settings, actions);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let (rect, _) = ui.allocate_exact_size(vec2(18.0, 30.0), Sense::hover());
                         paint_change_letter(ui, rect.left(), rect.center().y, letter);
@@ -866,12 +874,13 @@ pub fn whole_file_button(ui: &mut Ui, view: &DiffView, settings: &Settings, acti
     }
 }
 
-/// "Hide whitespace" / "Show whitespace", for text diffs.
-pub fn whitespace_button(ui: &mut Ui, view: &DiffView, actions: &mut Actions) {
-    let hidden = view.whitespace == Whitespace::Ignore;
-    if !hidden && !view.diff.as_ref().is_some_and(|d| !d.binary) {
+/// "Hide whitespace" / "Show whitespace", for text diffs. It follows the
+/// setting, not the shown diff, so it reads right while a diff reloads.
+pub fn whitespace_button(ui: &mut Ui, view: &DiffView, settings: &Settings, actions: &mut Actions) {
+    if view.diff.as_ref().is_some_and(|d| d.binary) {
         return;
     }
+    let hidden = settings.ignore_whitespace;
     let (label, tip) = if hidden {
         let tip = if view.staging.is_some() {
             "Show changes that only touch spaces, tabs or indentation. \
@@ -918,7 +927,7 @@ fn selection_bar(ui: &mut Ui, view: &DiffView, can: &Can, actions: &mut Actions)
                         .size(theme::SMALL_SIZE),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match view.staging {
+                    match view.line_staging() {
                         Some(Staging::Staged) => {
                             if can
                                 .why_not(button(ui, "Unstage lines", ButtonKind::Primary, can.ok))
