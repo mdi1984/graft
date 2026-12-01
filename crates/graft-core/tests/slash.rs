@@ -874,11 +874,36 @@ fn worktrees_holding_another_repository_are_kept() {
     // (in a clean and a changed worktree), and one added as a folder.
     ignore(&main, "tmp/");
     // And a submodule switched off: its history stays in the git dir.
-    let more = ["ignored-clone", "dirty-ignored", "embedded", "parked-lib"];
+    // And ones git's own walk skips: a repository started in a folder with
+    // tracked files, and a bare one (a local remote) in an ignored folder.
+    let more = [
+        "ignored-clone",
+        "dirty-ignored",
+        "embedded",
+        "parked-lib",
+        "initd",
+        "bare",
+        "bare-top",
+    ];
     let folders = merged_worktrees(tmp.path(), &git, &main, &more);
-    let [ignored_clone, dirty_ignored, embedded, parked] = &folders[..] else {
+    let [
+        ignored_clone,
+        dirty_ignored,
+        embedded,
+        parked,
+        initd,
+        bare,
+        bare_top,
+    ] = &folders[..]
+    else {
         unreachable!()
     };
+    commit(initd, "lib/x/a.txt", "tracked\n");
+    let inner = common::init(&initd.join("lib").join("x"));
+    commit(&inner, "own.txt", "only here\n");
+    let remote = bare.join("tmp").join("remote.git");
+    common::init_bare(&remote);
+    common::init_bare(&bare_top.join("mirror.git"));
     sh(parked, &[&add[..], &[url, "lib"]].concat());
     sh(parked, &["commit", "-q", "-m", "lib"]);
     sh(parked, &["submodule", "deinit", "-q", "-f", "lib"]);
@@ -1105,4 +1130,107 @@ fn a_repository_cloned_after_the_scan_keeps_the_worktree() {
     for folder in &folders {
         assert!(folder.join("tmp/other/fix.txt").exists());
     }
+}
+
+/// Edits to files git is told to skip (`--skip-worktree`, as for a local
+/// config, or `--assume-unchanged`) don't show in git's status, and
+/// `git worktree remove` deletes them: such a worktree is kept, also when
+/// the edit comes after the scan. A flagged file that was not edited
+/// keeps nothing.
+#[test]
+fn edits_git_is_told_to_skip_keep_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let git = common::git(&main);
+    let names = ["local-config", "assumed", "flagged-only", "edited-later"];
+    let folders = merged_worktrees(tmp.path(), &git, &main, &names);
+    let [local_config, assumed, flagged_only, edited_later] = &folders[..] else {
+        unreachable!()
+    };
+    let flag = |dir: &Path, how: &str| sh(dir, &["update-index", how, "a.txt"]);
+    flag(local_config, "--skip-worktree");
+    std::fs::write(local_config.join("a.txt"), "my settings\n").unwrap();
+    flag(assumed, "--assume-unchanged");
+    std::fs::write(assumed.join("a.txt"), "my settings\n").unwrap();
+    flag(flagged_only, "--skip-worktree");
+    flag(edited_later, "--skip-worktree");
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    for name in &names[..2] {
+        assert!(
+            plan.kept
+                .iter()
+                .any(|(n, why)| n == name && why.contains("git is told to skip")),
+            "{name}: {plan:?}"
+        );
+    }
+    let chosen: Vec<_> = names[2..].iter().map(|n| candidate(&plan, n)).collect();
+    assert!(
+        chosen.iter().all(|c| c.reason == Reason::Merged),
+        "{chosen:?}"
+    );
+    std::fs::write(edited_later.join("a.txt"), "my settings\n").unwrap();
+
+    let outcome = slash::execute(&git, &chosen, &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert!(outcome.errors[0].contains("git is told to skip"));
+    let slashed: Vec<_> = outcome.slashed.iter().map(|s| s.branch.as_str()).collect();
+    assert_eq!(slashed, ["flagged-only"]);
+    let text = std::fs::read_to_string(edited_later.join("a.txt")).unwrap();
+    assert_eq!(text, "my settings\n");
+}
+
+/// Forgetting missing worktrees forgets only the ones checked, not every
+/// missing one (`git worktree prune` would).
+#[test]
+fn only_the_checked_missing_worktrees_are_forgotten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let git = common::git(&main);
+    let folders = merged_worktrees(tmp.path(), &git, &main, &["gone-1", "gone-2"]);
+    for folder in &folders {
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let missing: Vec<_> = plan
+        .candidates
+        .iter()
+        .filter(|c| c.reason == Reason::MissingWorktree)
+        .cloned()
+        .collect();
+    assert_eq!(missing.len(), 2, "{plan:?}");
+    let checked = missing
+        .into_iter()
+        .find(|c| c.worktree.as_deref().is_some_and(|p| p.ends_with("gone-1")))
+        .unwrap();
+
+    let outcome = slash::execute(&git, &[checked], &CancelToken::default(), |_| {});
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(outcome.worktrees_removed, 1);
+    let left = sh(&main, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !left.contains("gone-1") && left.contains("gone-2"),
+        "{left}"
+    );
+}
+
+/// After the fetch, the scan says it is looking at the branches and
+/// worktrees (which can take a while), not the fetch's last line.
+#[test]
+fn the_scan_says_it_checks_worktrees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let git = common::git(&main);
+    let mut lines = Vec::new();
+    slash::scan(&git, &default_protected(), &CancelToken::default(), |p| {
+        lines.push(p.line)
+    })
+    .unwrap();
+    assert_eq!(lines, ["Checking branches and worktrees"]);
 }

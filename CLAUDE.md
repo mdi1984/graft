@@ -71,10 +71,12 @@ Promises the code doesn't make obvious; keep them when changing a feature.
 - Clone, fetch, push and pull show progress and can be cancelled.
 - Slash never touches the current or default branch, protected patterns,
   locked worktrees, ones whose status can't be read, ones with another
-  worktree inside their folder, or ones that hold another repository (a
-  submodule, or a clone even in an ignored folder; checked again right
-  before removing) (these show under Kept, grouped by reason, never checkable); removes
-  worktrees before their branches; "never pushed" and "no commits yet"
+  worktree inside their folder, ones that hold another repository (a
+  submodule, a bare repository, or a clone even in an ignored or tracked
+  folder) or edited files git is told to skip (skip-worktree,
+  assume-unchanged); both checked again right before removing (these show
+  under Kept, grouped by reason, never checkable); removes worktrees
+  before their branches; forgets only the missing worktrees checked; "never pushed" and "no commits yet"
   start unchecked; worktrees with uncommitted work (changes, an unfinished
   merge or rebase) are only checked one by one (no "Check all") and removed
   only if unchanged since the scan (status, file content, the operation's

@@ -195,17 +195,24 @@ pub fn scan(
     git: &Git,
     patterns: &str,
     cancel: &CancelToken,
-    on_progress: impl FnMut(Progress),
+    mut on_progress: impl FnMut(Progress),
 ) -> Result<Plan> {
     let has_remotes = !git.read(["remote"])?.trim().is_empty();
     let fetch_error = if has_remotes {
-        remote::fetch(git, true, cancel, on_progress)
+        remote::fetch(git, true, cancel, &mut on_progress)
             .err()
             .map(|e| format!("{e:#}"))
     } else {
         None
     };
     cancel.check()?;
+    // Looking into each worktree can take a while on big ones.
+    let checking = "Checking branches and worktrees".to_owned();
+    on_progress(Progress {
+        phase: checking.clone(),
+        fraction: None,
+        line: checking,
+    });
     let snap = snapshot::load(git)?;
     let mut plan = plan(git, &snap, patterns)?;
     plan.fetch_error = fetch_error;
@@ -276,10 +283,10 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
                 out.kept.push(keep("another worktree is inside its folder"));
                 continue;
             }
-            Some(wt) => match holds_repository(&git.at(&wt.path)) {
-                Ok(false) => Some(wt),
-                Ok(true) => {
-                    out.kept.push(keep(HOLDS_REPOSITORY));
+            Some(wt) => match must_keep(&git.at(&wt.path)) {
+                Ok(None) => Some(wt),
+                Ok(Some(why)) => {
+                    out.kept.push(keep(why));
                     continue;
                 }
                 Err(_) => {
@@ -413,57 +420,7 @@ pub fn execute(
             outcome.cancelled = true;
             return outcome;
         }
-        let removed = match (&c.branch, c.target) {
-            (Some(branch), Some(target)) if moved(git, branch, target) => Err(anyhow!(
-                "its branch {branch} moved since the scan (new commits?), so both were kept."
-            )),
-            _ if snapshot::load_worktrees(git, git.cwd())
-                .map_or(true, |all| holds_worktree(&all, path)) =>
-            {
-                Err(anyhow!(
-                    "another worktree is inside its folder, so it was kept with its branch."
-                ))
-            }
-            // git removes a clean worktree with a repository in an ignored
-            // folder, and any worktree with `--force`.
-            _ if path.exists() && !holds_repository(&git.at(path)).is_ok_and(|holds| !holds) => {
-                Err(anyhow!(
-                    "it holds another git repository now (a submodule or a clone), \
-                     so it was kept with its branch."
-                ))
-            }
-            // Uncommitted work goes only as the user saw it: anything
-            // changed since (an agent still working there) keeps it.
-            _ => match &c.unsaved {
-                Some(unsaved)
-                    if !unsaved_state(git, path).is_ok_and(|now| now.state == unsaved.state) =>
-                {
-                    Err(anyhow!(
-                        "it changed since the scan, so it was kept with its branch. \
-                         Close Slash and open it again to see it as it is now."
-                    ))
-                }
-                Some(_) => worktree::remove(git, path, true),
-                // git refuses to remove a changed worktree, not one where a
-                // merge or rebase started since the scan.
-                None if repo::in_progress(path).is_some() => Err(anyhow!(
-                    "a merge or rebase started there since the scan, so it was kept with its branch."
-                )),
-                // Nor one that went on with another branch (a folder deleted
-                // since is git's to forget).
-                None if path.exists()
-                    && c.branch.as_ref().is_some_and(|b| {
-                        git.at(path).current_branch().ok().flatten().as_ref() != Some(b)
-                    }) =>
-                {
-                    Err(anyhow!(
-                        "another branch or commit was checked out there since the scan, \
-                         so it was kept with its branch."
-                    ))
-                }
-                None => worktree::remove(git, path, false),
-            },
-        };
+        let removed = remove_checked(git, c, path);
         match removed {
             Ok(()) => outcome.worktrees_removed += 1,
             Err(e) => {
@@ -479,14 +436,24 @@ pub fn execute(
             outcome.cancelled = true;
             return outcome;
         }
-        match worktree::prune(git) {
-            Ok(()) => {
-                outcome.worktrees_removed += chosen
-                    .iter()
-                    .filter(|c| c.reason == Reason::MissingWorktree)
-                    .count();
+        // Only the ones checked: `git worktree prune` would forget every
+        // missing worktree.
+        let missing = chosen
+            .iter()
+            .filter(|c| c.reason == Reason::MissingWorktree)
+            .filter_map(|c| c.worktree.as_ref());
+        for path in missing {
+            let forgotten = if path.exists() {
+                Err(anyhow!("its folder is back, so it was kept."))
+            } else {
+                worktree::remove(git, path, false)
+            };
+            match forgotten {
+                Ok(()) => outcome.worktrees_removed += 1,
+                Err(e) => outcome
+                    .errors
+                    .push(format!("Worktree {}: {e:#}", display(path))),
             }
-            Err(e) => outcome.errors.push(format!("Pruning worktrees: {e:#}")),
         }
     }
     for c in chosen {
@@ -519,6 +486,64 @@ pub fn execute(
         }
     }
     outcome
+}
+
+/// Remove candidate `c`'s worktree at `path`, only while it is as the scan
+/// saw it: its branch where it was, no worktree or repository inside, and
+/// its uncommitted work (if any) unchanged.
+fn remove_checked(git: &Git, c: &Candidate, path: &Path) -> Result<()> {
+    if let (Some(branch), Some(target)) = (&c.branch, c.target)
+        && moved(git, branch, target)
+    {
+        bail!("its branch {branch} moved since the scan (new commits?), so both were kept.");
+    }
+    if snapshot::load_worktrees(git, git.cwd()).map_or(true, |all| holds_worktree(&all, path)) {
+        bail!("another worktree is inside its folder, so it was kept with its branch.");
+    }
+    // git removes a clean worktree with a repository in an ignored folder,
+    // and any worktree with `--force`. A folder deleted since is git's to
+    // forget.
+    if path.exists() {
+        match must_keep(&git.at(path)) {
+            Ok(None) => {}
+            Ok(Some(why)) => bail!("{why}, so it was kept with its branch."),
+            Err(_) => bail!("its worktree could not be checked, so it was kept with its branch."),
+        }
+    }
+    match &c.unsaved {
+        // Uncommitted work goes only as the user saw it: anything changed
+        // since (an agent still working there) keeps it.
+        Some(unsaved) => {
+            if !unsaved_state(git, path).is_ok_and(|now| now.state == unsaved.state) {
+                bail!(
+                    "it changed since the scan, so it was kept with its branch. \
+                     Close Slash and open it again to see it as it is now."
+                );
+            }
+            worktree::remove(git, path, true)
+        }
+        None => {
+            // git refuses to remove a changed worktree, not one where a
+            // merge or rebase started since the scan...
+            if repo::in_progress(path).is_some() {
+                bail!(
+                    "a merge or rebase started there since the scan, so it was kept with its branch."
+                );
+            }
+            // ...nor one that went on with another branch.
+            if path.exists()
+                && c.branch.as_ref().is_some_and(|b| {
+                    git.at(path).current_branch().ok().flatten().as_ref() != Some(b)
+                })
+            {
+                bail!(
+                    "another branch or commit was checked out there since the scan, \
+                     so it was kept with its branch."
+                );
+            }
+            worktree::remove(git, path, false)
+        }
+    }
 }
 
 /// What removing a worktree with `changed` files and `op` in progress
@@ -645,17 +670,24 @@ fn unsaved_state(git: &Git, path: &Path) -> Result<Unsaved> {
 /// a submodule (its history lives in the worktree's git dir), a repository
 /// added as a folder (`git add` of one with its own `.git`), or one cloned
 /// into a new or ignored folder (which git's status may not show).
-fn holds_repository(at: &Git) -> Result<bool> {
-    if repo::git_dir(at.cwd()).is_some_and(|d| d.join("modules").exists()) {
+fn holds_repository(at: &Git, index: &[IndexEntry]) -> Result<bool> {
+    let root = at.cwd();
+    if repo::git_dir(root).is_some_and(|d| d.join("modules").exists()) {
         return Ok(true);
     }
-    // A new or ignored folder that is a repository itself...
+    // A new or ignored folder that is a repository itself (a bare one too,
+    // or one just inside it, like `tmp/remote.git`)...
     let others = at.read(["ls-files", "-z", "--others", "--directory"])?;
-    if others
-        .split('\0')
-        .any(|p| p.ends_with('/') && at.cwd().join(p).join(".git").exists())
-    {
-        return Ok(true);
+    for folder in others.split('\0').filter(|p| p.ends_with('/')) {
+        let folder = root.join(folder);
+        if folder.join(".git").exists() || is_bare(&folder) {
+            return Ok(true);
+        }
+        if let Ok(children) = std::fs::read_dir(&folder)
+            && children.flatten().any(|c| is_bare(&c.path()))
+        {
+            return Ok(true);
+        }
     }
     // ...or holds one: `clean -n` only lists, and names each repository
     // inside such a folder that it would leave alone.
@@ -666,13 +698,93 @@ fn holds_repository(at: &Git) -> Result<bool> {
     {
         return Ok(true);
     }
-    let index = at.read(["ls-files", "--stage", "-z"])?;
-    Ok(index.split('\0').any(|record| {
-        record
-            .strip_prefix("160000 ")
-            .and_then(|rest| rest.split_once('\t'))
-            .is_some_and(|(_, path)| at.cwd().join(path).join(".git").exists())
-    }))
+    // A submodule's or added repository's folder, or any folder with
+    // tracked files: git's own walk skips a `.git` there (`git init` in
+    // a tracked folder).
+    let mut folders = std::collections::BTreeSet::new();
+    for entry in index {
+        if entry.mode == "160000" {
+            folders.insert(entry.path.as_str());
+        }
+        let mut path = entry.path.as_str();
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            if !folders.insert(parent) {
+                break;
+            }
+            path = parent;
+        }
+    }
+    Ok(folders
+        .iter()
+        .any(|folder| root.join(folder).join(".git").exists()))
+}
+
+/// Whether `folder` is a bare repository (no working folder).
+fn is_bare(folder: &Path) -> bool {
+    folder.join("HEAD").is_file() && folder.join("objects").is_dir() && folder.join("refs").is_dir()
+}
+
+/// One file in a worktree's index, as `git ls-files -v -s` lists it.
+struct IndexEntry {
+    /// git's tag: `S` for skip-worktree, lowercase for assume-unchanged.
+    tag: char,
+    mode: String,
+    blob: String,
+    path: String,
+}
+
+fn read_index(at: &Git) -> Result<Vec<IndexEntry>> {
+    let out = at.read(["ls-files", "-v", "-s", "-z"])?;
+    Ok(out
+        .split('\0')
+        .filter_map(|record| {
+            let (info, path) = record.split_once('\t')?;
+            let mut parts = info.split(' ');
+            let tag = parts.next()?.chars().next()?;
+            let mode = parts.next()?.to_owned();
+            let blob = parts.next()?.to_owned();
+            Some(IndexEntry {
+                tag,
+                mode,
+                blob,
+                path: path.to_owned(),
+            })
+        })
+        .collect())
+}
+
+/// Whether a file git is told not to look at (skip-worktree or
+/// assume-unchanged, e.g. a local config) was edited: git's status shows
+/// it as clean and `git worktree remove` deletes it.
+fn hidden_edits(at: &Git, index: &[IndexEntry]) -> Result<bool> {
+    let flagged: Vec<&IndexEntry> = index
+        .iter()
+        .filter(|e| e.tag == 'S' || e.tag.is_ascii_lowercase())
+        .filter(|e| e.mode != "160000" && at.cwd().join(&e.path).exists())
+        .collect();
+    if flagged.is_empty() {
+        return Ok(false);
+    }
+    let paths: String = flagged.iter().map(|e| format!("{}\n", e.path)).collect();
+    let out = at.run_input(["hash-object", "--stdin-paths"], paths.as_bytes())?;
+    let now = out.stdout_str();
+    let mut now = now.lines();
+    Ok(flagged
+        .iter()
+        .any(|e| now.next().map(str::trim) != Some(e.blob.as_str())))
+}
+
+/// Why the worktree `at` must stay, if it must: it holds another
+/// repository or edits git's status doesn't show.
+fn must_keep(at: &Git) -> Result<Option<&'static str>> {
+    let index = read_index(at)?;
+    if holds_repository(at, &index)? {
+        return Ok(Some(HOLDS_REPOSITORY));
+    }
+    if hidden_edits(at, &index)? {
+        return Ok(Some(HIDDEN_EDITS));
+    }
+    Ok(None)
 }
 
 /// Whether another worktree of `all` (one whose folder is there) lies
@@ -746,6 +858,9 @@ fn tree_hashes(path: &Path) -> Result<Vec<(String, u64)>> {
 fn moved(git: &Git, branch: &str, target: Oid) -> bool {
     !matches!(git.rev(&local_ref(branch)), Ok(Some(at)) if at == target)
 }
+
+const HIDDEN_EDITS: &str =
+    "its worktree has edited files git is told to skip (skip-worktree or assume-unchanged)";
 
 const HOLDS_REPOSITORY: &str = "its worktree holds another git repository (a submodule or a clone)";
 
