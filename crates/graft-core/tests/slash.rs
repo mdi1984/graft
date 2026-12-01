@@ -1234,3 +1234,77 @@ fn the_scan_says_it_checks_worktrees() {
     .unwrap();
     assert_eq!(lines, ["Checking branches and worktrees"]);
 }
+
+/// A flagged file committed with CRLF, unedited, while `core.autocrlf`
+/// would now store it with LF: git's status shows it as unchanged, and so
+/// does Slash (the worktree is offered, not kept).
+#[test]
+fn an_unedited_crlf_file_git_is_told_to_skip_keeps_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    sh(&main, &["config", "core.autocrlf", "false"]);
+    commit(&main, "a.txt", "a\n");
+    commit(&main, "w.txt", "one\r\ntwo\r\n");
+    let git = common::git(&main);
+    let folders = merged_worktrees(tmp.path(), &git, &main, &["crlf"]);
+    sh(&main, &["config", "core.autocrlf", "true"]);
+    sh(&folders[0], &["update-index", "--skip-worktree", "w.txt"]);
+    assert_eq!(sh(&folders[0], &["status", "--porcelain"]), "");
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    assert_eq!(candidate(&plan, "crlf").reason, Reason::Merged, "{plan:?}");
+}
+
+/// Listing a worktree with a sparse index adds no hint to Git output that
+/// would read as a problem.
+#[test]
+fn a_sparse_worktree_adds_no_hint_to_git_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    commit(&main, "docs/d.txt", "d\n");
+    commit(&main, "src/s.txt", "s\n");
+    let console = graft_core::console::Console::default();
+    let git = Git::new(&main, console.clone());
+    let folders = merged_worktrees(tmp.path(), &git, &main, &["sparse"]);
+    let cone = ["sparse-checkout", "set", "--cone", "--sparse-index", "src"];
+    sh(&folders[0], &cone);
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    assert_eq!(
+        candidate(&plan, "sparse").reason,
+        Reason::Merged,
+        "{plan:?}"
+    );
+    let entries = console.snapshot();
+    let listed = entries
+        .iter()
+        .find(|e| e.command.contains("ls-files -v"))
+        .expect("the worktree's files were listed");
+    assert!(!listed.stderr.contains("sparse"), "{}", listed.stderr);
+}
+
+/// A branch checked without its missing worktree says what to do, not
+/// that it is checked out somewhere.
+#[test]
+fn a_branch_whose_missing_worktree_was_not_checked_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let git = common::git(&main);
+    let folders = merged_worktrees(tmp.path(), &git, &main, &["lost"]);
+    std::fs::remove_dir_all(&folders[0]).unwrap();
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let branch = candidate(&plan, "lost");
+    let outcome = slash::execute(&git, &[branch], &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert!(
+        outcome.errors[0].contains("Missing worktrees"),
+        "{:?}",
+        outcome.errors
+    );
+}

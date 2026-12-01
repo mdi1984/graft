@@ -766,12 +766,20 @@ fn hidden_edits(at: &Git, index: &[IndexEntry]) -> Result<bool> {
         return Ok(false);
     }
     let paths: String = flagged.iter().map(|e| format!("{}\n", e.path)).collect();
-    let out = at.run_input(["hash-object", "--stdin-paths"], paths.as_bytes())?;
-    let now = out.stdout_str();
-    let mut now = now.lines();
+    // As git would store the file now, and as it is: a file committed
+    // with CRLF that `core.autocrlf` would now convert still matches as
+    // it is.
+    let hashes = |extra: &[&str]| -> Result<Vec<String>> {
+        let args = [&["hash-object", "--stdin-paths"][..], extra].concat();
+        let out = at.run_input(args, paths.as_bytes())?.stdout_str();
+        Ok(out.lines().map(|l| l.trim().to_owned()).collect())
+    };
+    let filtered = hashes(&[])?;
+    let raw = hashes(&["--no-filters"])?;
     Ok(flagged
         .iter()
-        .any(|e| now.next().map(str::trim) != Some(e.blob.as_str())))
+        .enumerate()
+        .any(|(i, e)| filtered.get(i) != Some(&e.blob) && raw.get(i) != Some(&e.blob)))
 }
 
 /// Why the worktree `at` must stay, if it must: it holds another
@@ -876,7 +884,14 @@ fn delete_branch(git: &Git, branch: &str, target: Oid) -> Result<()> {
     }
     let full = local_ref(branch);
     let checked_out = git.read(["for-each-ref", "--format=%(worktreepath)", &full])?;
-    if !checked_out.trim().is_empty() {
+    let checked_out = checked_out.trim();
+    if !checked_out.is_empty() {
+        if !git.native_path(checked_out).exists() {
+            bail!(
+                "its worktree folder is missing and was not forgotten, so it was kept. \
+                 Check it under Missing worktrees too."
+            );
+        }
         bail!("it is checked out in a worktree, so it was kept.");
     }
     // Git sees a worktree detached while it rebases the branch.
