@@ -91,9 +91,12 @@ impl SlashView {
     }
 
     /// The shown candidates of one group (`reason`), or all of them.
+    /// Never the ones only checked one by one (see
+    /// [`Reason::checks_together`]).
     fn shown_in(&self, reason: Option<Reason>) -> Vec<usize> {
         self.shown()
             .into_iter()
+            .filter(|(_, c)| c.reason.checks_together())
             .filter(|(_, c)| reason.is_none_or(|r| c.reason == r))
             .map(|(i, _)| i)
             .collect()
@@ -518,6 +521,7 @@ mod tests {
             target: None,
             worktree: None,
             suggested,
+            unsaved: None,
         };
         let kept = |name: &str, why: &str| (name.to_owned(), why.to_owned());
         let plan = Plan {
@@ -526,6 +530,7 @@ mod tests {
                 candidate(Reason::NoCommitsYet, "new-a", false),
                 candidate(Reason::NoCommitsYet, "new-b", false),
                 candidate(Reason::NeverPushed, "idea", false),
+                candidate(Reason::Unsaved, "wip", false),
             ],
             kept: vec![
                 kept("main", "protected name"),
@@ -556,6 +561,19 @@ mod tests {
         assert_eq!(view(&project).chosen_indexes(), [0, 1, 2]);
         project.apply(Action::CheckShownSlash(Some(Reason::Merged), false));
         assert_eq!(view(&project).chosen_indexes(), [1, 2]);
+
+        // Uncommitted work is never checked with others, only by itself.
+        project.apply(Action::CheckShownSlash(None, true));
+        assert_eq!(view(&project).chosen_indexes(), [0, 1, 2, 3]);
+        assert!(view(&project).all_shown_checked(None));
+        project.apply(Action::CheckShownSlash(Some(Reason::Unsaved), true));
+        assert_eq!(view(&project).chosen_indexes(), [0, 1, 2, 3]);
+        project.apply(Action::ToggleSlashItem(4));
+        assert_eq!(view(&project).chosen_indexes(), [0, 1, 2, 3, 4]);
+        project.apply(Action::CheckShownSlash(None, false));
+        assert_eq!(view(&project).chosen_indexes(), [4]);
+        project.apply(Action::ToggleSlashItem(4));
+        project.apply(Action::CheckShownSlash(Some(Reason::NoCommitsYet), true));
         let mut view = project.slash.take().unwrap();
 
         assert_eq!(

@@ -114,12 +114,17 @@ fn plan_ui(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     section_label(ui, title);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(8.0);
-                        check_link(ui, view, Some(reason), actions);
-                    });
+                    if reason.checks_together() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            check_link(ui, view, Some(reason), actions);
+                        });
+                    }
                 });
-                if matches!(reason, Reason::NeverPushed | Reason::NoCommitsYet) {
+                if matches!(
+                    reason,
+                    Reason::NeverPushed | Reason::NoCommitsYet | Reason::Unsaved
+                ) {
                     small_text(ui, detail, color::dirty_fg());
                 } else {
                     hint(ui, detail);
@@ -302,6 +307,13 @@ fn section(reason: Reason) -> (&'static str, &'static str) {
             "Not merged and never pushed: their commits exist only on this computer. \
              They can still be restored from Recently slashed.",
         ),
+        Reason::Unsaved => (
+            "Uncommitted work",
+            "Their worktree has changes that were never committed, or a merge or \
+             rebase that was not finished. These go with the folder and cannot be \
+             restored, so check each one yourself. If one changes before you press \
+             Slash, it is kept.",
+        ),
     }
 }
 
@@ -343,6 +355,12 @@ fn candidate_row(
                 ui.available_width(),
             );
             ui.label(galley).on_hover_text(full);
+        });
+    }
+    if let Some(unsaved) = &candidate.unsaved {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            small_text(ui, &format!("Loses {}", unsaved.what), color::dirty_fg());
         });
     }
 }

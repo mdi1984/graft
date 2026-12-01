@@ -90,12 +90,13 @@ fn scan_execute_and_restore() {
     assert!(!idea.suggested);
     assert!(find("main").is_none());
     assert!(find("release/1").is_none());
-    assert!(find("merged-dirty").is_none());
-    assert!(
-        plan.kept
-            .iter()
-            .any(|(n, why)| n == "merged-dirty" && why.contains("uncommitted"))
+    let dirty_one = find("merged-dirty").unwrap();
+    assert_eq!(
+        (dirty_one.reason, dirty_one.suggested),
+        (Reason::Unsaved, false)
     );
+    let what = &dirty_one.unsaved.as_ref().unwrap().what;
+    assert_eq!(what, "1 file with uncommitted changes");
     assert!(plan.kept.iter().any(|(n, _)| n == "release/1"));
     assert!(
         plan.candidates
@@ -522,17 +523,17 @@ fn a_branch_being_rebased_is_kept() {
     assert_eq!(snap.main_branch(), Some("fix"));
     assert!(!snap.worktree_for_branch("feat").unwrap().is_main);
     let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
-    for branch in ["fix", "feat"] {
-        let name = Some(branch);
-        assert!(plan.candidates.iter().all(|c| c.branch.as_deref() != name));
-        assert!(plan.kept.iter().any(|(b, _)| b == branch), "{plan:?}");
-    }
-    assert!(
-        plan.kept
-            .iter()
-            .any(|(b, why)| b == "feat" && why.contains("rebase in progress")),
-        "{plan:?}"
-    );
+    // The main folder's branch is kept; the linked worktree's is offered
+    // only one by one, as uncommitted work.
+    let fix = Some("fix");
+    assert!(plan.candidates.iter().all(|c| c.branch.as_deref() != fix));
+    assert!(plan.kept.iter().any(|(b, _)| b == "fix"), "{plan:?}");
+    let feat = plan
+        .candidates
+        .iter()
+        .find(|c| c.branch.as_deref() == Some("feat"))
+        .unwrap();
+    assert_eq!((feat.reason, feat.suggested), (Reason::Unsaved, false));
 
     // Chosen anyway (a plan from before the rebase): still kept.
     let chosen: Vec<_> = ["fix", "feat"]
@@ -542,6 +543,7 @@ fn a_branch_being_rebased_is_kept() {
             target: Some(snap.branch(branch).unwrap().target),
             worktree: None,
             suggested: true,
+            unsaved: None,
         })
         .into();
     let outcome = slash::execute(&git, &chosen, &CancelToken::default(), |_| {});
@@ -554,4 +556,82 @@ fn a_branch_being_rebased_is_kept() {
     );
     let after = snapshot::load(&git).unwrap();
     assert!(after.branch("fix").is_some() && after.branch("feat").is_some());
+}
+
+/// Worktrees with uncommitted work (changes, an unfinished rebase) are
+/// offered unchecked, and go with their branch when checked. One that
+/// changed after the scan stays, with its branch: Slash never throws away
+/// work the user did not see.
+#[test]
+fn uncommitted_work_goes_only_as_it_was_seen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let git = common::git(&main);
+    let mut folders = Vec::new();
+    for name in ["dirty", "busy", "rebasing"] {
+        let folder = tmp.path().join(name);
+        let start = Start::NewBranch {
+            name: name.into(),
+            base: "main".into(),
+        };
+        worktree::add(&git, &folder, &start).unwrap();
+        folders.push(folder);
+    }
+    // Merged into main (a commit of its own), then edited again.
+    for folder in &folders[..2] {
+        commit(folder, "own.txt", "mine\n");
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        sh(&main, &["merge", "-q", "--no-edit", name]);
+        std::fs::write(folder.join("a.txt"), "edited\n").unwrap();
+        std::fs::write(folder.join("new.txt"), "new\n").unwrap();
+    }
+    // A rebase that stopped on a conflict, never pushed.
+    let rebasing = &folders[2];
+    commit(rebasing, "a.txt", "rebasing\n");
+    commit(&main, "a.txt", "main moved\n");
+    let rebase = std::process::Command::new("git")
+        .args(["rebase", "main"])
+        .current_dir(rebasing)
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success(), "the rebase must stop");
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let find = |name: &str| {
+        plan.candidates
+            .iter()
+            .find(|c| c.branch.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name}: {plan:?}"))
+            .clone()
+    };
+    for name in ["dirty", "busy", "rebasing"] {
+        let c = find(name);
+        assert_eq!((c.reason, c.suggested), (Reason::Unsaved, false), "{name}");
+        assert!(!c.reason.checks_together());
+    }
+    assert_eq!(
+        find("dirty").unsaved.unwrap().what,
+        "2 files with uncommitted changes"
+    );
+    let what = find("rebasing").unsaved.unwrap().what;
+    assert!(what.starts_with("an unfinished rebase"), "{what}");
+
+    // "busy" is still being worked on after the scan.
+    std::fs::write(folders[1].join("new.txt"), "more\n").unwrap();
+    let chosen: Vec<_> = ["dirty", "busy", "rebasing"].map(find).into();
+    let outcome = slash::execute(&git, &chosen, &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert!(outcome.errors[0].contains("changed since the scan"));
+    let slashed: Vec<_> = outcome.slashed.iter().map(|s| s.branch.as_str()).collect();
+    assert_eq!(slashed, ["dirty", "rebasing"]);
+    assert!(!folders[0].exists() && !folders[2].exists());
+    assert_eq!(
+        std::fs::read_to_string(folders[1].join("new.txt")).unwrap(),
+        "more\n"
+    );
+    let after = snapshot::load(&git).unwrap();
+    assert!(after.branch("busy").is_some());
+    assert!(after.branch("dirty").is_none() && after.branch("rebasing").is_none());
 }

@@ -70,10 +70,12 @@ Promises the code doesn't make obvious; keep them when changing a feature.
   with exit code and output; errors become readable notifications.
 - Clone, fetch, push and pull show progress and can be cancelled.
 - Slash never touches the current or default branch, protected patterns,
-  locked or dirty worktrees (these show under Kept, grouped by reason, never
-  checkable); removes worktrees before their branches; "never pushed" and
-  "no commits yet" start unchecked; every deletion goes to the undo log
-  ("Recently slashed").
+  locked worktrees or ones whose status can't be read (these show under Kept,
+  grouped by reason, never checkable); removes worktrees before their
+  branches; "never pushed" and "no commits yet" start unchecked; worktrees
+  with uncommitted work (changes, an unfinished merge or rebase) are only
+  checked one by one (no "Check all") and removed only if unchanged since
+  the scan; every deletion goes to the undo log ("Recently slashed").
 - Push forces only as `--force-with-lease`; Pull follows the repo's pull
   settings, where the branch is checked out; a branch checked out nowhere
   (Pull in its menu) only fast-forwards. Reset hard asks first; Undo last commit is guarded by the reflog.

@@ -3,13 +3,15 @@
 //! are merged into the default branch, branches never pushed and new
 //! branches without commits of their own (both not pre-selected), and
 //! worktree entries whose folder is missing. Worktrees go before their
-//! branches.
+//! branches. Worktrees with uncommitted work (changes, or a merge or rebase
+//! left unfinished) are offered on their own, never pre-selected, and are
+//! removed only if they are still exactly as the scan saw them.
 //! Never touched: the main worktree's branch, the default branch, protected
-//! names, locked or dirty worktrees. Every deleted branch is reported with its
-//! commit so it can be restored.
+//! names, locked worktrees and those whose status can't be read. Every
+//! deleted branch is reported with its commit so it can be restored.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 
@@ -19,7 +21,7 @@ use crate::model::{
     Branch, DEFAULT_BRANCHES, Oid, RepoSnapshot, Upstream, Worktree, branch_name, local_ref,
 };
 use crate::paths::{display, folder_name, glob_match, pattern_list};
-use crate::{refs, remote, repo, snapshot, worktree};
+use crate::{refs, remote, repo, snapshot, status, worktree};
 
 /// The branch name patterns Slash never proposes unless the user changes
 /// them, besides the default branch: the usual default branch names and
@@ -44,6 +46,28 @@ pub enum Reason {
     NoCommitsYet,
     /// A worktree whose folder no longer exists.
     MissingWorktree,
+    /// Its worktree has uncommitted work (see [`Unsaved`]), lost when it
+    /// goes. Checked one by one only.
+    Unsaved,
+}
+
+impl Reason {
+    /// Whether "Check all" may check it with others; [`Reason::Unsaved`]
+    /// is only ever checked one by one.
+    pub fn checks_together(self) -> bool {
+        self != Reason::Unsaved
+    }
+}
+
+/// Uncommitted work in a candidate's worktree, which removing it throws
+/// away: changed or new files, or a merge or rebase left unfinished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsaved {
+    /// What would be lost, e.g. "3 files with uncommitted changes".
+    pub what: String,
+    /// The worktree's state at the scan (see [`unsaved_state`]); Slash
+    /// removes it only while it is still the same.
+    state: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +81,8 @@ pub struct Candidate {
     pub worktree: Option<PathBuf>,
     /// Pre-selected in the dialog.
     pub suggested: bool,
+    /// The uncommitted work in `worktree` (for [`Reason::Unsaved`]).
+    pub unsaved: Option<Unsaved>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -238,18 +264,24 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
                     .push(keep("the status of its worktree could not be read"));
                 continue;
             }
-            Some(wt) if wt.in_progress.is_some() => {
-                out.kept
-                    .push(keep("its worktree has a merge or rebase in progress"));
-                continue;
-            }
-            Some(wt) if wt.is_dirty() => {
-                out.kept.push(keep("its worktree has uncommitted changes"));
-                continue;
-            }
-            Some(wt) => Some(wt.path.clone()),
+            Some(wt) => Some(wt),
             None => None,
         };
+        let unsaved = match worktree.filter(|wt| wt.in_progress.is_some() || wt.is_dirty()) {
+            Some(wt) => match unsaved_state(git, &wt.path) {
+                Ok(state) => Some(Unsaved {
+                    what: unsaved_what(wt),
+                    state,
+                }),
+                Err(_) => {
+                    out.kept
+                        .push(keep("the status of its worktree could not be read"));
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let worktree = worktree.map(|wt| wt.path.clone());
         // A branch created from the default branch is "merged" before it has
         // commits of its own: a new worktree an agent has not committed in
         // yet, with its ignored .env and build output. It gets its own
@@ -267,12 +299,17 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
             (Reason::Merged, created) => (reason, created.is_some() || worktree.is_none()),
             (reason, _) => (reason, reason != Reason::NeverPushed),
         };
+        let (reason, suggested) = match unsaved {
+            Some(_) => (Reason::Unsaved, false),
+            None => (reason, suggested),
+        };
         out.candidates.push(Candidate {
             reason,
             branch: Some(name.to_owned()),
             target: Some(branch.target),
             worktree,
             suggested,
+            unsaved,
         });
     }
     for wt in snap.worktrees.iter().filter(|wt| wt.prunable && !wt.locked) {
@@ -282,16 +319,18 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
             target: None,
             worktree: Some(wt.path.clone()),
             suggested: true,
+            unsaved: None,
         });
     }
     // Gone first, then merged, missing worktrees, no commits yet, never
-    // pushed: the ones not pre-selected last.
+    // pushed, uncommitted work: the ones not pre-selected last.
     let rank = |r: Reason| match r {
         Reason::Gone => 0,
         Reason::Merged => 1,
         Reason::MissingWorktree => 2,
         Reason::NoCommitsYet => 3,
         Reason::NeverPushed => 4,
+        Reason::Unsaved => 5,
     };
     out.candidates.sort_by_key(|c| rank(c.reason));
     Ok(out)
@@ -342,7 +381,17 @@ pub fn execute(
             (Some(branch), Some(target)) if moved(git, branch, target) => Err(anyhow!(
                 "its branch {branch} moved since the scan (new commits?), so both were kept."
             )),
-            _ => worktree::remove(git, path, false),
+            // Uncommitted work goes only as the user saw it: anything
+            // changed since (an agent still working there) keeps it.
+            _ => match &c.unsaved {
+                Some(unsaved) if unsaved_state(git, path).ok() != Some(unsaved.state.clone()) => {
+                    Err(anyhow!(
+                        "it changed since the scan, so it was kept with its branch. Check it and slash again."
+                    ))
+                }
+                Some(_) => worktree::remove(git, path, true),
+                None => worktree::remove(git, path, false),
+            },
         };
         match removed {
             Ok(()) => outcome.worktrees_removed += 1,
@@ -399,6 +448,51 @@ pub fn execute(
         }
     }
     outcome
+}
+
+/// What removing `wt` would lose, for the dialog.
+fn unsaved_what(wt: &Worktree) -> String {
+    let changes = match wt.dirty() {
+        0 => None,
+        1 => Some("1 file with uncommitted changes".to_owned()),
+        n => Some(format!("{n} files with uncommitted changes")),
+    };
+    let unfinished = wt.in_progress.as_ref().map(|op| {
+        let what = match op.kind {
+            crate::model::Operation::Merge => "merge",
+            crate::model::Operation::Rebase => "rebase",
+            crate::model::Operation::CherryPick => "cherry-pick",
+            crate::model::Operation::Revert => "revert",
+        };
+        format!("an unfinished {what}")
+    });
+    match (unfinished, changes) {
+        (Some(op), Some(changes)) => format!("{op} and {changes}"),
+        (Some(op), None) => op,
+        (None, Some(changes)) => changes,
+        (None, None) => String::new(),
+    }
+}
+
+/// The uncommitted work in the worktree at `path`, to tell whether it
+/// changed: its commit, any merge or rebase in progress, its status (every
+/// changed, new and conflicted file) and each such file's size and time of
+/// last change. Ahead and behind are left out: a fetch changes them, not
+/// the work.
+fn unsaved_state(git: &Git, path: &Path) -> Result<String> {
+    let at = git.at(path);
+    let mut status = status::load(&at)?;
+    (status.ahead, status.behind) = (0, 0);
+    let head = at.rev("HEAD")?;
+    let op = repo::in_progress(at.cwd());
+    let mut state = format!("{head:?}\n{op:?}\n{status:?}");
+    for entry in &status.entries {
+        let file = std::fs::metadata(at.cwd().join(&entry.path))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        state.push_str(&format!("\n{} {file:?}", entry.path));
+    }
+    Ok(state)
 }
 
 /// Whether `branch` no longer points at `target`, the commit the scan saw
