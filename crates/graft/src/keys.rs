@@ -896,6 +896,16 @@ mod tests {
         );
     }
 
+    /// Someone who gave Ctrl+A to Stage all before 1.1.0 keeps it: the new
+    /// Ctrl+A for selecting every file gives way.
+    #[test]
+    fn select_all_files_leaves_a_ctrl_a_the_user_took() {
+        let saved = BTreeMap::from([("stage-all".to_owned(), "Ctrl+A".to_owned())]);
+        let keys = Keymap::from_saved(&saved);
+        assert_eq!(keys.get(Command::StageAll), parse("Ctrl+A"));
+        assert_eq!(keys.get(Command::SelectAllFiles), None);
+    }
+
     #[test]
     fn unknown_saved_entries_are_skipped() {
         let saved = BTreeMap::from([

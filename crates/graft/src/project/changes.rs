@@ -1851,9 +1851,11 @@ mod tests {
         };
         let shown = |p: &Project| p.diff_view.as_ref().unwrap().key.path.clone();
 
+        let asked = project.selection();
         let all_of = |list, key: &FileKey| Action::SelectAllFiles {
             list,
             key: key.clone(),
+            asked: asked.clone(),
         };
         let b = unstaged("b.txt");
         // Nothing shown, or another file shown by then: nothing changes.
@@ -1864,6 +1866,16 @@ mod tests {
         assert_eq!(picked(&project), None);
 
         project.apply(Action::SelectFile(b.clone()));
+        // Pressed in another worktree: nothing changes here.
+        project.apply(Action::SelectAllFiles {
+            list: FileList::Unstaged,
+            key: b.clone(),
+            asked: crate::project::Selection {
+                worktree: root.join("elsewhere"),
+                branch: None,
+            },
+        });
+        assert_eq!(picked(&project), None);
         project.apply(all_of(FileList::Unstaged, &b));
         let all = ["a.txt", "b.txt", "c.txt", "new.txt"];
         assert_eq!(

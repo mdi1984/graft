@@ -94,7 +94,7 @@ fn plan_ui(
         .filter(|(_, s)| view.shows(Some(&s.branch), None))
         .collect();
     if !plan.candidates.is_empty() || !plan.kept.is_empty() || !slashed.is_empty() {
-        filter_row(ui, view, view.can_check_shown(None), actions);
+        filter_row(ui, view, actions);
     }
 
     ScrollArea::vertical()
@@ -114,7 +114,7 @@ fn plan_ui(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     section_label(ui, title);
-                    if reason.checks_together() {
+                    if view.check_link(Some(reason)).is_some() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(8.0);
                             check_link(ui, view, Some(reason), actions);
@@ -220,23 +220,25 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The text of the link that checks the shown rows of a group (`reason`)
-/// or of all groups, or unchecks them when all are checked; and whether it
-/// unchecks.
-fn check_text(view: &SlashView, reason: Option<Reason>) -> (&'static str, bool) {
-    let all = view.all_shown_checked(reason);
-    let text = match (reason, all) {
+/// The text of the link over the shown rows of a group (`reason`) or of
+/// all groups (see [`SlashView::check_link`]), and whether it unchecks;
+/// `None` when there is no link.
+fn check_text(view: &SlashView, reason: Option<Reason>) -> Option<(&'static str, bool)> {
+    let unchecks = view.check_link(reason)?;
+    let text = match (reason, unchecks) {
         (None, true) => "Uncheck all shown",
         (None, false) => "Check all shown",
         (Some(_), true) => "Uncheck all",
         (Some(_), false) => "Check all",
     };
-    (text, all)
+    Some((text, unchecks))
 }
 
-/// The link from [`check_text`].
+/// The link from [`check_text`], if there is one.
 fn check_link(ui: &mut Ui, view: &SlashView, reason: Option<Reason>, actions: &mut Actions) {
-    let (link, all) = check_text(view, reason);
+    let Some((link, unchecks)) = check_text(view, reason) else {
+        return;
+    };
     let text = RichText::new(link)
         .font(theme::small())
         .color(if view.running {
@@ -248,35 +250,30 @@ fn check_link(ui: &mut Ui, view: &SlashView, reason: Option<Reason>, actions: &m
         .add_enabled(!view.running, egui::Label::new(text).sense(Sense::click()))
         .on_hover_cursor(CursorIcon::PointingHand);
     if response.clicked() {
-        actions.push(Action::CheckShownSlash(reason, !all));
+        actions.push(Action::CheckShownSlash(reason, !unchecks));
     }
 }
 
-/// The filter field, and at its right a link that checks the shown rows
-/// (or unchecks them, when all are checked) while `any_shown`.
-fn filter_row(ui: &mut Ui, view: &SlashView, any_shown: bool, actions: &mut Actions) {
-    let (link, _) = check_text(view, None);
+/// The filter field, and at its right the link over all shown rows.
+fn filter_row(ui: &mut Ui, view: &SlashView, actions: &mut Actions) {
+    let link = check_text(view, None);
     ui.add_space(4.0);
     ui.add_enabled_ui(!view.running, |ui| {
         ui.horizontal(|ui| {
-            let link_width = ui
-                .painter()
-                .layout_no_wrap(link.to_owned(), theme::small(), color::text())
-                .size()
-                .x;
-            let gap = ui.spacing().item_spacing.x;
-            let width = if any_shown {
-                WIDTH - link_width - 3.0 * gap
-            } else {
-                WIDTH
-            };
+            let link_width = link.map_or(0.0, |(text, _)| {
+                let gap = ui.spacing().item_spacing.x;
+                let size = ui
+                    .painter()
+                    .layout_no_wrap(text.to_owned(), theme::small(), color::text())
+                    .size();
+                size.x + 3.0 * gap
+            });
             let mut filter = view.filter.clone();
+            let width = WIDTH - link_width;
             if text_field(ui, &mut filter, "Filter by branch or folder", width).changed() {
                 actions.push(Action::SetSlashFilter(filter));
             }
-            if any_shown {
-                check_link(ui, view, None, actions);
-            }
+            check_link(ui, view, None, actions);
         });
     });
 }

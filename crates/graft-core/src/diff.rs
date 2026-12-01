@@ -2,6 +2,7 @@
 //! (as bytes, so CRLF and odd encodings survive), and building patches from a
 //! selection of lines for staging, unstaging and discarding.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use anyhow::Result;
@@ -200,6 +201,19 @@ pub fn load_with(
     old_path: Option<&str>,
     whitespace: Whitespace,
 ) -> Result<FileDiff> {
+    load_lines(git, source, path, old_path, whitespace, None)
+}
+
+/// [`load_with`], with `context` unchanged lines around each change
+/// instead of git's default.
+fn load_lines(
+    git: &Git,
+    source: &Source,
+    path: &str,
+    old_path: Option<&str>,
+    whitespace: Whitespace,
+    context: Option<usize>,
+) -> Result<FileDiff> {
     let old_path = renamed_from(source, old_path);
     let mut args: Vec<String> = ["diff", "--no-color", "--no-ext-diff", "--histogram"]
         .iter()
@@ -222,6 +236,9 @@ pub fn load_with(
     }
     if whitespace == Whitespace::Ignore {
         args.push("--ignore-all-space".into());
+    }
+    if let Some(context) = context {
+        args.push(format!("--unified={context}"));
     }
     args.push("--".into());
     if *source == Source::Untracked {
@@ -340,7 +357,49 @@ pub fn load_expanded(
         return Ok((diff, None));
     }
     let gaps = expand(&mut diff, &old, reveal, keep);
+    if whitespace == Whitespace::Ignore {
+        new_side_context(git, source, path, old_path, &old, &mut diff)?;
+    }
     Ok((diff, Some(gaps)))
+}
+
+/// With whitespace ignored, the unchanged lines [`expand`] filled in from
+/// the old version may differ from the new one in whitespace: show them as
+/// they are now, from a diff that holds every line.
+fn new_side_context(
+    git: &Git,
+    source: &Source,
+    path: &str,
+    old_path: Option<&str>,
+    old: &[u8],
+    diff: &mut FileDiff,
+) -> Result<()> {
+    let lines = split_lines(old).count();
+    let added: usize = diff.hunks.iter().map(|h| h.new_count as usize).sum();
+    let whole = load_lines(
+        git,
+        source,
+        path,
+        old_path,
+        Whitespace::Ignore,
+        Some(lines + added + 1),
+    )?;
+    let now: HashMap<u32, &Line> = whole
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .filter(|l| l.kind != Kind::Removed)
+        .filter_map(|l| Some((l.new_no?, l)))
+        .collect();
+    for line in diff.hunks.iter_mut().flat_map(|h| &mut h.lines) {
+        if line.kind == Kind::Context
+            && let Some(new) = line.new_no.and_then(|n| now.get(&n))
+        {
+            line.content.clone_from(&new.content);
+            line.no_newline = new.no_newline;
+        }
+    }
+    Ok(())
 }
 
 /// Whether every old line the diff shows is in `old` at its number. With

@@ -102,15 +102,24 @@ impl SlashView {
             .collect()
     }
 
-    /// Whether a link to check the shown rows (all, or the group `reason`)
-    /// has something to check.
-    pub fn can_check_shown(&self, reason: Option<Reason>) -> bool {
-        !self.shown_in(reason).is_empty()
+    /// The link over the shown rows (all, or the group `reason`): `false`
+    /// checks them, `true` unchecks them (every row it could check is
+    /// checked, or it could check none but some row is checked by hand),
+    /// `None` shows no link.
+    pub fn check_link(&self, reason: Option<Reason>) -> Option<bool> {
+        if !self.shown_in(reason).is_empty() {
+            return Some(self.all_shown_checked(reason));
+        }
+        let checked = self
+            .shown()
+            .into_iter()
+            .any(|(i, c)| reason.is_none_or(|r| c.reason == r) && self.is_checked(i));
+        checked.then_some(true)
     }
 
     /// Whether every shown candidate (of the group `reason`, or of all)
     /// is checked, and at least one shows: then the link unchecks them.
-    pub fn all_shown_checked(&self, reason: Option<Reason>) -> bool {
+    fn all_shown_checked(&self, reason: Option<Reason>) -> bool {
         let shown = self.shown_in(reason);
         !shown.is_empty() && shown.iter().all(|i| self.is_checked(*i))
     }
@@ -215,8 +224,6 @@ impl Project {
         }
     }
 
-    /// Check (or uncheck) every shown candidate, or those of one group
-    /// (`reason`); hidden ones keep theirs.
     /// Check the shown rows (all, or the group `reason`), or uncheck them.
     /// Unchecking also takes the rows only checked one by one: it is the
     /// safe way.
@@ -591,7 +598,7 @@ mod tests {
         // Unchecking all takes it too: the safe way.
         project.apply(Action::CheckShownSlash(None, false));
         assert!(view(&project).chosen_indexes().is_empty());
-        assert!(view(&project).can_check_shown(None));
+        assert_eq!(view(&project).check_link(None), Some(false));
         project.apply(Action::CheckShownSlash(Some(Reason::NoCommitsYet), true));
         let mut view = project.slash.take().unwrap();
 
@@ -605,9 +612,14 @@ mod tests {
         view.filter = "rel".to_owned();
         assert_eq!(view.kept_groups(), [("protected name", vec!["release/1"])]);
         assert!(view.shown_in(new).is_empty());
-        // Only uncommitted work shown: no link that could check nothing.
+        // Only uncommitted work shown: no link that could check nothing,
+        // but one that unchecks what was checked by hand.
         view.filter = "wip".to_owned();
-        assert!(!view.can_check_shown(None));
+        assert_eq!(view.check_link(None), None);
+        assert_eq!(view.check_link(Some(Reason::Unsaved)), None);
+        view.checked[4] = true;
+        assert_eq!(view.check_link(None), Some(true));
+        assert_eq!(view.check_link(Some(Reason::Unsaved)), Some(true));
     }
 
     /// Saved as before, when the id was a hex string.

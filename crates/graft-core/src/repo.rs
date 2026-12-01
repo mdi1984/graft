@@ -182,6 +182,10 @@ pub fn in_progress(worktree: &Path) -> Option<InProgress> {
     let (marker, kind) = OPERATION_MARKERS
         .into_iter()
         .find(|(marker, _)| dir.join(marker).exists())?;
+    let kind = match first_line(marker).split_whitespace().next() {
+        Some("revert") if marker == "sequencer/todo" => Operation::Revert,
+        _ => kind,
+    };
     let or = |text: String, empty: &str| {
         if text.is_empty() {
             empty.to_owned()
@@ -199,7 +203,10 @@ pub fn in_progress(worktree: &Path) -> Option<InProgress> {
             None => "Rebasing".to_owned(),
         },
         Operation::Merge => or(first_line("MERGE_MSG"), "Merging"),
-        Operation::CherryPick => format!("Cherry-picking: {}", first_line("MERGE_MSG")),
+        Operation::CherryPick => match first_line("MERGE_MSG") {
+            message if message.is_empty() => "Cherry-picking".to_owned(),
+            message => format!("Cherry-picking: {message}"),
+        },
         Operation::Revert => or(first_line("MERGE_MSG"), "Reverting"),
     };
     Some(InProgress {

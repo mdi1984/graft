@@ -697,3 +697,169 @@ fn quiet_changes_after_the_scan_keep_the_worktree() {
     let after = snapshot::load(&git).unwrap();
     assert!(names.iter().all(|name| after.branch(name).is_some()));
 }
+
+/// More changes the worktree's status and file times don't show: a file
+/// rewritten to the same size with its old time, more work in a changed
+/// submodule, a longer merge message, and (in a clean worktree) another
+/// branch checked out. A worktree switched to another branch while the
+/// scan ran is kept, not offered.
+#[test]
+fn hidden_changes_after_the_scan_keep_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let lib = common::init(&tmp.path().join("lib"));
+    commit(&lib, "l.txt", "lib\n");
+    let git = common::git(&main);
+    let names = ["rewritten", "submodule", "messaging", "moved-on", "raced"];
+    let mut folders = Vec::new();
+    for name in names {
+        let folder = tmp.path().join(name);
+        let start = Start::NewBranch {
+            name: name.into(),
+            base: "main".into(),
+        };
+        worktree::add(&git, &folder, &start).unwrap();
+        commit(&folder, &format!("{name}.txt"), "mine\n");
+        if name == "submodule" {
+            let url = lib.to_str().unwrap();
+            let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+            sh(&folder, &[&add[..], &[url, "lib"]].concat());
+            sh(&folder, &["commit", "-q", "-m", "lib"]);
+        }
+        sh(&main, &["merge", "-q", "--no-edit", name]);
+        folders.push(folder);
+    }
+    let [rewritten, submodule, messaging, moved_on, raced] = &folders[..] else {
+        unreachable!()
+    };
+    std::fs::write(rewritten.join("same.txt"), "aaaa\n").unwrap();
+    std::fs::write(submodule.join("lib").join("l.txt"), "changed\n").unwrap();
+    let tree = sh(messaging, &["rev-parse", "HEAD^{tree}"]);
+    let empty = sh(
+        messaging,
+        &["commit-tree", &tree, "-p", "HEAD", "-m", "empty"],
+    );
+    sh(
+        messaging,
+        &["merge", "-q", "--no-ff", "--no-commit", &empty],
+    );
+    std::fs::write(raced.join("wip.txt"), "wip\n").unwrap();
+
+    let snap = snapshot::load(&git).unwrap();
+    // Between the snapshot and the scan's own read of it.
+    sh(raced, &["switch", "-q", "-c", "release/1"]);
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    assert!(
+        plan.kept
+            .iter()
+            .any(|(n, why)| n == "raced" && why.contains("changed during the scan")),
+        "{plan:?}"
+    );
+    let chosen: Vec<_> = names[..4]
+        .iter()
+        .map(|name| {
+            plan.candidates
+                .iter()
+                .find(|c| c.branch.as_deref() == Some(*name))
+                .unwrap_or_else(|| panic!("{name}: {plan:?}"))
+                .clone()
+        })
+        .collect();
+    assert_eq!(chosen[3].reason, Reason::Merged, "clean at the scan");
+
+    let same = rewritten.join("same.txt");
+    let time = std::fs::metadata(&same).unwrap().modified().unwrap();
+    std::fs::write(&same, "bbbb\n").unwrap();
+    let file = std::fs::File::options().write(true).open(&same).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    std::fs::write(submodule.join("lib").join("l.txt"), "changed again\n").unwrap();
+    let git_dir = sh(messaging, &["rev-parse", "--absolute-git-dir"]);
+    let message = Path::new(&git_dir).join("MERGE_MSG");
+    let mut text = std::fs::read_to_string(&message).unwrap();
+    text.push_str("Why this merge waits.\n");
+    std::fs::write(&message, text).unwrap();
+    sh(moved_on, &["switch", "-q", "-c", "moved-on-2"]);
+
+    let outcome = slash::execute(&git, &chosen, &CancelToken::default(), |_| {});
+    assert_eq!(outcome.errors.len(), 4, "{:?}", outcome.errors);
+    assert!(outcome.slashed.is_empty());
+    assert!(folders.iter().all(|f| f.exists()));
+    let after = snapshot::load(&git).unwrap();
+    assert!(names.iter().all(|name| after.branch(name).is_some()));
+}
+
+/// A cherry-pick of several commits that stopped, was committed by hand
+/// and not continued is still unfinished: it is not a clean worktree
+/// "Check all" may take.
+#[test]
+fn a_cherry_pick_left_halfway_is_unfinished_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    sh(&main, &["switch", "-q", "-c", "source"]);
+    commit(&main, "a.txt", "from source\n");
+    commit(&main, "b.txt", "b\n");
+    sh(&main, &["switch", "-q", "main"]);
+    let git = common::git(&main);
+    let folder = tmp.path().join("picking");
+    let start = Start::NewBranch {
+        name: "picking".into(),
+        base: "main".into(),
+    };
+    worktree::add(&git, &folder, &start).unwrap();
+    commit(&folder, "a.txt", "mine\n");
+    let pick = common::try_sh(&folder, &["cherry-pick", "main..source"]);
+    assert!(!pick.status.success(), "the first pick must stop");
+    std::fs::write(folder.join("a.txt"), "resolved\n").unwrap();
+    sh(&folder, &["add", "a.txt"]);
+    sh(&folder, &["commit", "-q", "--no-edit"]);
+
+    let op = graft_core::repo::in_progress(&folder).expect("still cherry-picking");
+    assert_eq!(op.kind, graft_core::Operation::CherryPick);
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let c = plan
+        .candidates
+        .iter()
+        .find(|c| c.branch.as_deref() == Some("picking"))
+        .unwrap_or_else(|| panic!("{plan:?}"));
+    assert_eq!((c.reason, c.suggested), (Reason::Unsaved, false));
+    assert_eq!(
+        c.unsaved.as_ref().unwrap().what,
+        "an unfinished cherry-pick"
+    );
+}
+
+/// A repository inside a worktree goes with all its history: the dialog
+/// says so, not "1 file".
+#[test]
+fn a_repository_inside_a_worktree_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = common::init(&tmp.path().join("app"));
+    commit(&main, "a.txt", "a\n");
+    let git = common::git(&main);
+    let folder = tmp.path().join("cloned");
+    let start = Start::NewBranch {
+        name: "cloned".into(),
+        base: "main".into(),
+    };
+    worktree::add(&git, &folder, &start).unwrap();
+    std::fs::write(folder.join("a.txt"), "edited\n").unwrap();
+    let inner = common::init(&folder.join("dep"));
+    commit(&inner, "fix.txt", "fixed\n");
+
+    let snap = snapshot::load(&git).unwrap();
+    let plan = slash::plan(&git, &snap, &default_protected()).unwrap();
+    let c = plan
+        .candidates
+        .iter()
+        .find(|c| c.branch.as_deref() == Some("cloned"))
+        .unwrap_or_else(|| panic!("{plan:?}"));
+    assert_eq!(
+        c.unsaved.as_ref().unwrap().what,
+        "1 file with uncommitted changes and the git repository dep/ inside it, \
+         with its history"
+    );
+}

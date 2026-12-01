@@ -984,4 +984,12 @@ fn ignoring_whitespace_hides_reindented_lines() {
     assert_eq!(gaps, Some(Vec::new()), "every unchanged line shows");
     let all: usize = d.hunks.iter().map(|h| h.lines.len()).sum();
     assert_eq!(all, 31, "30 lines, one of them old and new");
+    // Unchanged lines show as they are now, with their new whitespace.
+    let now = |n: u32| {
+        let line = d.hunks.iter().flat_map(|h| &h.lines);
+        let mut line = line.filter(|l| l.new_no == Some(n) && l.kind == diff::Kind::Context);
+        String::from_utf8_lossy(&line.next().unwrap().content).into_owned()
+    };
+    assert_eq!(now(3).trim_end_matches('\r'), "    line 3");
+    assert_eq!(now(4).trim_end_matches('\r'), "line 4\t");
 }

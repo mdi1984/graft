@@ -125,10 +125,12 @@ pub enum Action {
         range: bool,
     },
     /// Select every file of `list` (Ctrl+A), the list of the shown file
-    /// `key`; nothing if another file is shown by then.
+    /// `key` in the worktree `asked`; nothing if another file or worktree
+    /// is shown by then.
     SelectAllFiles {
         list: graft_core::FileList,
         key: FileKey,
+        asked: Selection,
     },
     /// Toggle a changed line; with shift, select the range from the anchor.
     ClickLine {
@@ -1074,7 +1076,7 @@ impl Project {
         self.next_question();
     }
 
-    pub(super) fn selection(&self) -> Selection {
+    pub fn selection(&self) -> Selection {
         Selection {
             worktree: self.nav.worktree.clone(),
             branch: Some(self.worktree().and_then(|wt| wt.branch.clone())),
@@ -1084,9 +1086,7 @@ impl Project {
     /// Whether the same worktree and branch are selected as when `asked`;
     /// if not, says so and nothing should run.
     pub(super) fn still_selected(&mut self, asked: &Selection) -> bool {
-        let now = self.selection();
-        let same = graft_core::paths::same_path(&now.worktree, &asked.worktree)
-            && (asked.branch.is_none() || now.branch == asked.branch);
+        let same = self.is_selected(asked);
         if !same {
             self.notices.push(
                 "Nothing was done: the selected worktree or its branch changed while \
@@ -1095,6 +1095,13 @@ impl Project {
             );
         }
         same
+    }
+
+    /// Whether the same worktree and branch are selected as when `asked`.
+    fn is_selected(&self, asked: &Selection) -> bool {
+        let now = self.selection();
+        graft_core::paths::same_path(&now.worktree, &asked.worktree)
+            && (asked.branch.is_none() || now.branch == asked.branch)
     }
 
     pub fn apply(&mut self, action: Action) {
@@ -1114,7 +1121,11 @@ impl Project {
 
             Action::SelectFile(key) => self.select_file(key),
             Action::PickFile { list, key, range } => self.pick_file(list, key, range),
-            Action::SelectAllFiles { list, key } => self.select_all_files(list, &key),
+            Action::SelectAllFiles { list, key, asked } => {
+                if self.is_selected(&asked) {
+                    self.select_all_files(list, &key);
+                }
+            }
             Action::ClickLine { hunk, line, shift } => self.click_line(hunk, line, shift),
             Action::DragLine { hunk, line } => self.drag_line(hunk, line),
             Action::ClearLines => self.clear_lines(),

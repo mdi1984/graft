@@ -99,6 +99,7 @@ fn keyboard(ui: &Ui, project: &Project, status: &WorktreeStatus, actions: &mut A
         actions.push(Action::SelectAllFiles {
             list: *list,
             key: key.clone(),
+            asked: project.selection(),
         });
     }
     if project.can_act().is_err() {
