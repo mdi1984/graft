@@ -4,8 +4,8 @@
 //! for a coding agent in one go), Open in IDE and Merge.
 
 use egui::{
-    Align, Frame, Id, Key, Layout, Margin, Panel, Rect, RichText, ScrollArea, Sense, TextEdit, Ui,
-    pos2, vec2,
+    Align, Frame, Id, Key, Layout, Margin, Panel, PopupCloseBehavior, Rect, RichText, ScrollArea,
+    Sense, TextEdit, Ui, pos2, vec2,
 };
 use graft_core::review::{Review, ReviewFile};
 use graft_core::{Change, RepoSnapshot, Worktree};
@@ -49,7 +49,9 @@ pub fn show(ui: &mut Ui, project: &mut Project, actions: &mut Actions) {
             Panel::top("review-header")
                 .frame(header_frame())
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| base_picker(ui, &snap, wt, base.as_deref(), actions));
+                    ui.horizontal(|ui| {
+                        base_picker(ui, project, &snap, wt, base.as_deref(), actions);
+                    });
                 });
             empty_state(ui, "Nothing to review", e);
             return;
@@ -164,6 +166,7 @@ fn header(
         let base = project.review_state().and_then(|s| s.base.clone());
         base_picker(
             ui,
+            project,
             snap,
             wt,
             base.as_deref().or(Some(&review.base)),
@@ -268,9 +271,10 @@ fn progress(ui: &mut Ui, review: &Review, viewed: usize) {
     });
 }
 
-/// "Reviewing feature against [main ▾]".
+/// "Reviewing feature against [main ▾]", favorites first in the list.
 fn base_picker(
     ui: &mut Ui,
+    project: &Project,
     snap: &RepoSnapshot,
     wt: &Worktree,
     base: Option<&str>,
@@ -286,19 +290,52 @@ fn base_picker(
     // What could be merged into the branch is what it can be reviewed
     // against (a detached HEAD: every branch).
     let current = wt.branch.as_deref().unwrap_or_default();
+    let choices = project.favorites_first(snap.merge_choices(current));
     egui::ComboBox::from_id_salt("review-base")
         .selected_text(RichText::new(base.unwrap_or("pick a branch")).font(theme::mono()))
         .height(360.0)
+        // A click on a star keeps the list open.
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
-            for name in snap.merge_choices(current) {
-                if ui
-                    .selectable_label(base == Some(name), RichText::new(name).font(theme::mono()))
-                    .clicked()
-                {
-                    actions.push(Action::SetReviewBase(name.to_owned()));
+            let mut was_favorite = false;
+            for &(name, favorite) in &choices {
+                if was_favorite && !favorite {
+                    ui.separator();
                 }
+                was_favorite = favorite;
+                ui.horizontal(|ui| {
+                    if star_button(ui, favorite).clicked() {
+                        actions.push(Action::ToggleFavorite(name.to_owned()));
+                    }
+                    let text = RichText::new(name).font(theme::mono());
+                    if ui.selectable_label(base == Some(name), text).clicked() {
+                        actions.push(Action::SetReviewBase(name.to_owned()));
+                        ui.close();
+                    }
+                });
             }
         });
+}
+
+/// A star that makes a branch a favorite (outlined) or stops it being one
+/// (filled).
+fn star_button(ui: &mut Ui, favorite: bool) -> egui::Response {
+    let size = 18.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let color = match (favorite, response.hovered()) {
+        (true, _) => color::dirty_fg(),
+        (false, true) => color::text_mid(),
+        (false, false) => color::text_faint(),
+    };
+    super::icons::star(ui.painter(), rect.shrink(1.0), favorite, color);
+    let tip = if favorite {
+        "Remove from favorites"
+    } else {
+        "Add to favorites: they come first in this list"
+    };
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
 }
 
 /// Merge the reviewed branch into the base, where the base is checked out.
@@ -584,6 +621,7 @@ fn file_header(
                     }
                     if let Some(view) = project.diff(DiffOwner::Review) {
                         diff_view::whole_file_button(ui, view, project.settings(), actions);
+                        diff_view::whitespace_button(ui, view, actions);
                     }
                 });
             });

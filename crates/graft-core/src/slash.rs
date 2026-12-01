@@ -1,7 +1,9 @@
 //! Slash: clean up branches and worktrees that are done. Fetch with prune,
 //! then propose branches whose upstream is gone, branches whose own commits
-//! are merged into the default branch, branches never pushed (not
-//! pre-selected), and worktree entries whose folder is missing. Worktrees go before their branches.
+//! are merged into the default branch, branches never pushed and new
+//! branches without commits of their own (both not pre-selected), and
+//! worktree entries whose folder is missing. Worktrees go before their
+//! branches.
 //! Never touched: the main worktree's branch, the default branch, protected
 //! names, locked or dirty worktrees. Every deleted branch is reported with its
 //! commit so it can be restored.
@@ -36,6 +38,10 @@ pub enum Reason {
     Merged,
     /// No upstream and not merged: its commits exist only here.
     NeverPushed,
+    /// Created from the default branch and still where it started: work
+    /// that has not begun (or a worktree an agent has not committed in
+    /// yet). Removing its worktree deletes the ignored files in it.
+    NoCommitsYet,
     /// A worktree whose folder no longer exists.
     MissingWorktree,
 }
@@ -246,20 +252,20 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
         };
         // A branch created from the default branch is "merged" before it has
         // commits of its own: a new worktree an agent has not committed in
-        // yet, with its ignored .env and build output. One checked out from
-        // its own remote branch is not new work. Without its start in the
+        // yet, with its ignored .env and build output. It gets its own
+        // group, not pre-selected. One checked out from its own remote
+        // branch is not new work. Without its start in the
         // reflog (expired on old branches), a lone branch is pre-selected
         // (undo brings it back) but a worktree, whose folder undo can't
         // restore, is not.
-        let suggested = match (reason, created.get(name)) {
+        let (reason, suggested) = match (reason, created.get(name)) {
             (Reason::Merged, Some(start))
                 if start.at == branch.target && !start.checked_out_from_upstream(branch) =>
             {
-                out.kept.push(keep("it has no commits of its own yet"));
-                continue;
+                (Reason::NoCommitsYet, false)
             }
-            (Reason::Merged, created) => created.is_some() || worktree.is_none(),
-            (reason, _) => reason != Reason::NeverPushed,
+            (Reason::Merged, created) => (reason, created.is_some() || worktree.is_none()),
+            (reason, _) => (reason, reason != Reason::NeverPushed),
         };
         out.candidates.push(Candidate {
             reason,
@@ -278,12 +284,14 @@ pub fn plan(git: &Git, snap: &RepoSnapshot, patterns: &str) -> Result<Plan> {
             suggested: true,
         });
     }
-    // Gone first, then merged, missing worktrees, never pushed.
+    // Gone first, then merged, missing worktrees, no commits yet, never
+    // pushed: the ones not pre-selected last.
     let rank = |r: Reason| match r {
         Reason::Gone => 0,
         Reason::Merged => 1,
         Reason::MissingWorktree => 2,
-        Reason::NeverPushed => 3,
+        Reason::NoCommitsYet => 3,
+        Reason::NeverPushed => 4,
     };
     out.candidates.sort_by_key(|c| rank(c.reason));
     Ok(out)

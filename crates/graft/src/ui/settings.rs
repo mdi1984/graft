@@ -76,6 +76,7 @@ impl Page {
             Page::Diffs => {
                 draft.wrap_lines = d.wrap_lines;
                 draft.whole_file = d.whole_file;
+                draft.ignore_whitespace = d.ignore_whitespace;
                 draft.review_folders = d.review_folders;
             }
             Page::Remote => {
@@ -809,6 +810,13 @@ fn diffs_section(ui: &mut Ui, form: &mut SettingsForm, _: &mut View) {
         &format!(
             "Diffs show every line, not just the changes and a few lines around them.{switch}"
         ),
+    );
+    ui.checkbox(&mut form.draft.ignore_whitespace, "Ignore whitespace");
+    hint(
+        ui,
+        "Diffs hide lines that only changed in spaces, tabs or indentation. \
+         Stage, unstage and discard whole files then: single lines and hunks need \
+         every change shown.",
     );
 }
 

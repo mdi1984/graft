@@ -136,10 +136,11 @@ fn scan_execute_and_restore() {
 }
 
 /// A new worktree for an agent starts at main, so its branch is "merged"
-/// until the agent commits: Slash must not offer to remove its folder (and
-/// the ignored files in it, which Recently slashed cannot bring back).
+/// until the agent commits: Slash offers it in its own group, unchecked,
+/// as removing its folder deletes the ignored files in it, which Recently
+/// slashed cannot bring back.
 #[test]
-fn branches_without_commits_of_their_own_are_not_merged() {
+fn branches_without_commits_of_their_own_are_offered_unchecked() {
     let tmp = tempfile::tempdir().unwrap();
     let main = common::init(&tmp.path().join("app"));
     commit(
@@ -185,28 +186,31 @@ fn branches_without_commits_of_their_own_are_not_merged() {
             .find(|c| c.branch.as_deref() == Some(name))
     };
     for fresh in ["agent/x", "fresh"] {
-        assert!(find(fresh).is_none(), "{plan:?}");
-        assert!(
-            plan.kept
-                .iter()
-                .any(|(b, why)| b == fresh && why.contains("no commits of its own")),
-            "{plan:?}"
-        );
+        let c = find(fresh).unwrap();
+        assert_eq!((c.reason, c.suggested), (Reason::NoCommitsYet, false));
     }
+    let at = find("agent/x").unwrap().worktree.clone().unwrap();
+    assert!(at.ends_with("agent"), "{at:?}");
     let done = find("done").unwrap();
     assert_eq!((done.reason, done.suggested), (Reason::Merged, true));
     let old = find("old").unwrap();
     assert_eq!((old.reason, old.suggested), (Reason::Merged, true));
 
-    let chosen: Vec<_> = plan
-        .candidates
-        .into_iter()
-        .filter(|c| c.suggested)
-        .collect();
+    let (chosen, rest): (Vec<_>, Vec<_>) = plan.candidates.into_iter().partition(|c| c.suggested);
     let outcome = slash::execute(&git, &chosen, &CancelToken::default(), |_| {});
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert!(agent.join(".env").exists());
     assert!(snapshot::load(&git).unwrap().branch("agent/x").is_some());
+
+    // Checked by hand, a new branch goes with its worktree, ignored files
+    // and all, and can be restored.
+    let outcome = slash::execute(&git, &rest, &CancelToken::default(), |_| {});
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(!agent.exists());
+    let snap = snapshot::load(&git).unwrap();
+    assert!(snap.branch("agent/x").is_none() && snap.branch("fresh").is_none());
+    let slashed: Vec<_> = outcome.slashed.iter().map(|s| s.branch.as_str()).collect();
+    assert_eq!(slashed, ["agent/x", "fresh"]);
 }
 
 /// "No commits of its own" needs to know where a branch started: not
@@ -269,12 +273,8 @@ fn only_branches_started_as_new_work_count_as_having_no_commits_yet() {
         let c = find(name);
         assert_eq!((c.reason, c.suggested), (Reason::Merged, true), "{name}");
     }
-    assert!(
-        plan.kept
-            .iter()
-            .any(|(b, why)| b == "agent/y" && why.contains("no commits of its own")),
-        "{plan:?}"
-    );
+    let c = find("agent/y");
+    assert_eq!((c.reason, c.suggested), (Reason::NoCommitsYet, false));
 }
 
 /// Ignored build output (node_modules, target…) nested deeper than Windows'

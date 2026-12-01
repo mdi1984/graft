@@ -86,11 +86,8 @@ fn plan_ui(
     }
 
     let shown = view.shown();
-    let kept: Vec<_> = plan
-        .kept
-        .iter()
-        .filter(|(name, _)| view.shows(Some(name), None))
-        .collect();
+    let kept = view.kept_groups();
+    let kept_count: usize = kept.iter().map(|(_, names)| names.len()).sum();
     let recent: Vec<_> = slashed
         .iter()
         .enumerate()
@@ -115,8 +112,14 @@ fn plan_ui(
                 let reason = rows[0].1.reason;
                 let (title, detail) = section(reason);
                 ui.add_space(6.0);
-                section_label(ui, title);
-                if reason == Reason::NeverPushed {
+                ui.horizontal(|ui| {
+                    section_label(ui, title);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        check_link(ui, view, Some(reason), actions);
+                    });
+                });
+                if matches!(reason, Reason::NeverPushed | Reason::NoCommitsYet) {
                     small_text(ui, detail, color::dirty_fg());
                 } else {
                     hint(ui, detail);
@@ -129,15 +132,26 @@ fn plan_ui(
             if !kept.is_empty() {
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(
-                    RichText::new(format!("Kept ({})", kept.len())).color(color::text_mid()),
+                    RichText::new(format!("Kept ({kept_count})")).color(color::text_mid()),
                 )
                 .id_salt("slash-kept")
                 .show(ui, |ui| {
-                    for (name, why) in kept {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(name).font(theme::mono()).color(color::text()));
-                            hint(ui, why);
-                        });
+                    hint(ui, "Slash never deletes these.");
+                    for (why, names) in kept {
+                        ui.add_space(4.0);
+                        small_text(
+                            ui,
+                            &format!("{} ({})", capitalized(why), names.len()),
+                            color::text_mid(),
+                        );
+                        for name in names {
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new(name).font(theme::mono()).color(color::text()),
+                                );
+                            });
+                        }
                     }
                 });
             }
@@ -192,15 +206,51 @@ fn plan_ui(
     actions.extend(action);
 }
 
+/// `text` with its first letter in upper case.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// The text of the link that checks the shown rows of a group (`reason`)
+/// or of all groups, or unchecks them when all are checked; and whether it
+/// unchecks.
+fn check_text(view: &SlashView, reason: Option<Reason>) -> (&'static str, bool) {
+    let all = view.all_shown_checked(reason);
+    let text = match (reason, all) {
+        (None, true) => "Uncheck all shown",
+        (None, false) => "Check all shown",
+        (Some(_), true) => "Uncheck all",
+        (Some(_), false) => "Check all",
+    };
+    (text, all)
+}
+
+/// The link from [`check_text`].
+fn check_link(ui: &mut Ui, view: &SlashView, reason: Option<Reason>, actions: &mut Actions) {
+    let (link, all) = check_text(view, reason);
+    let text = RichText::new(link)
+        .font(theme::small())
+        .color(if view.running {
+            color::text_faint()
+        } else {
+            color::ahead_fg()
+        });
+    let response = ui
+        .add_enabled(!view.running, egui::Label::new(text).sense(Sense::click()))
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if response.clicked() {
+        actions.push(Action::CheckShownSlash(reason, !all));
+    }
+}
+
 /// The filter field, and at its right a link that checks the shown rows
 /// (or unchecks them, when all are checked) while `any_shown`.
 fn filter_row(ui: &mut Ui, view: &SlashView, any_shown: bool, actions: &mut Actions) {
-    let all = view.all_shown_checked();
-    let link = if all {
-        "Uncheck all shown"
-    } else {
-        "Check all shown"
-    };
+    let (link, _) = check_text(view, None);
     ui.add_space(4.0);
     ui.add_enabled_ui(!view.running, |ui| {
         ui.horizontal(|ui| {
@@ -220,19 +270,7 @@ fn filter_row(ui: &mut Ui, view: &SlashView, any_shown: bool, actions: &mut Acti
                 actions.push(Action::SetSlashFilter(filter));
             }
             if any_shown {
-                let text = RichText::new(link)
-                    .font(theme::small())
-                    .color(if view.running {
-                        color::text_faint()
-                    } else {
-                        color::ahead_fg()
-                    });
-                let response = ui
-                    .add(egui::Label::new(text).sense(Sense::click()))
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if response.clicked() {
-                    actions.push(Action::CheckShownSlash(!all));
-                }
+                check_link(ui, view, None, actions);
             }
         });
     });
@@ -252,6 +290,12 @@ fn section(reason: Reason) -> (&'static str, &'static str) {
         Reason::MissingWorktree => (
             "Missing worktrees",
             "Worktrees whose folder was deleted. Only git's record of them goes.",
+        ),
+        Reason::NoCommitsYet => (
+            "No commits yet",
+            "New branches still at the commit they started from. Their worktree \
+             folder goes too, with ignored files such as .env and build output, \
+             which cannot be restored.",
         ),
         Reason::NeverPushed => (
             "Never pushed",

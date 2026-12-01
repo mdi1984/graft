@@ -29,6 +29,7 @@ pub enum Command {
     StageAll,
     UnstageAll,
     DiscardFile,
+    SelectAllFiles,
     NextFile,
     PreviousFile,
     Commit,
@@ -125,7 +126,7 @@ use Command as C;
 use Scope::{FileStatus, General, Review};
 
 /// In the order of [`Command`].
-const COMMANDS: [Spec; 24] = [
+const COMMANDS: [Spec; 25] = [
     spec(C::Search, "search", "Search", General, ctrl(Key::K)),
     spec(
         C::NewTab,
@@ -257,6 +258,13 @@ const COMMANDS: [Spec; 24] = [
         plain(Key::Delete),
     ),
     spec(
+        C::SelectAllFiles,
+        "select-all-files",
+        "Select every file of the selected file's list",
+        FileStatus,
+        ctrl(Key::A),
+    ),
+    spec(
         C::NextFile,
         "next-file",
         "Next file",
@@ -339,6 +347,12 @@ impl Command {
     /// type text.
     fn while_typing(self) -> bool {
         matches!(self, Command::Commit | Command::SaveComment)
+    }
+
+    /// Left to a text field that has the keyboard, where the same keys
+    /// mean something (Ctrl+A selects its text).
+    fn yields_to_typing(self) -> bool {
+        matches!(self, Command::SelectAllFiles)
     }
 
     /// Holding the keys repeats only moving around, never an action.
@@ -500,7 +514,7 @@ impl Keymap {
     /// Ctrl or Alt (except F1, F2, …) never fire while a text field has the
     /// keyboard, and Space and Enter go to a button that has it.
     pub fn pressed(&self, ctx: &egui::Context, command: Command) -> bool {
-        if behind_dialog(ctx) {
+        if behind_dialog(ctx) || (command.yields_to_typing() && ctx.text_edit_focused()) {
             return false;
         }
         let repeat = command.repeats();

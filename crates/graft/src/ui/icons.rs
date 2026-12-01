@@ -34,6 +34,29 @@ pub enum Icon {
     Sparkle,
 }
 
+/// A five-pointed star in `rect`, outlined or `filled`: a favorite.
+pub fn star(painter: &Painter, rect: Rect, filled: bool, color: Color32) {
+    let scale = rect.width() / 24.0;
+    let center = rect.min + vec2(12.0, 12.5) * scale;
+    // Points and the corners between them, clockwise from the top.
+    let corner = |k: usize| {
+        let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
+        let r = if k.is_multiple_of(2) { 9.5 } else { 4.0 } * scale;
+        center + vec2(a.cos(), a.sin()) * r
+    };
+    let corners: Vec<Pos2> = (0..10).map(corner).collect();
+    if filled {
+        let inner: Vec<Pos2> = corners.iter().skip(1).step_by(2).copied().collect();
+        painter.add(Shape::convex_polygon(inner, color, Stroke::NONE));
+        for k in (0..10).step_by(2) {
+            let points = vec![corners[(k + 9) % 10], corners[k], corners[k + 1]];
+            painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+    } else {
+        painter.add(Shape::closed_line(corners, Stroke::new(1.3, color)));
+    }
+}
+
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let scale = rect.width() / 24.0;
     let p = |x: f32, y: f32| rect.min + vec2(x, y) * scale;

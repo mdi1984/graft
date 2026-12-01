@@ -183,6 +183,24 @@ pub fn tracking_items(
     true
 }
 
+/// "Add to favorites" or "Remove from favorites" for the branch `name`
+/// (local, or remote like `origin/main`): Review's base picker lists
+/// favorites first.
+pub fn favorite_item(ui: &mut Ui, project: &Project, name: &str, actions: &mut Actions) {
+    let label = if project.is_favorite(name) {
+        "Remove from favorites"
+    } else {
+        "Add to favorites"
+    };
+    let response = ui
+        .button(label)
+        .on_hover_text("Favorites come first when you pick a branch to review against");
+    if response.clicked() {
+        actions.push(Action::ToggleFavorite(name.to_owned()));
+        ui.close();
+    }
+}
+
 fn new_worktree_item(ui: &mut Ui, name: &str, named: bool, can: &Can, actions: &mut Actions) {
     let label = if named {
         format!("New worktree for {name}…")

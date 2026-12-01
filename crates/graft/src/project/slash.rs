@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use graft_core::paths::folder_name;
-use graft_core::slash::{self, Candidate, Outcome, Plan, Slashed};
+use graft_core::slash::{self, Candidate, Outcome, Plan, Reason, Slashed};
 use graft_core::{Oid, is_cancelled};
 use serde::{Deserialize, Serialize};
 
@@ -90,11 +90,39 @@ impl SlashView {
             .collect()
     }
 
-    /// Whether every shown candidate is checked (and at least one shows):
-    /// then the link unchecks them.
-    pub fn all_shown_checked(&self) -> bool {
-        let shown = self.shown();
-        !shown.is_empty() && shown.iter().all(|(i, _)| self.is_checked(*i))
+    /// The shown candidates of one group (`reason`), or all of them.
+    fn shown_in(&self, reason: Option<Reason>) -> Vec<usize> {
+        self.shown()
+            .into_iter()
+            .filter(|(_, c)| reason.is_none_or(|r| c.reason == r))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Whether every shown candidate (of the group `reason`, or of all)
+    /// is checked, and at least one shows: then the link unchecks them.
+    pub fn all_shown_checked(&self, reason: Option<Reason>) -> bool {
+        let shown = self.shown_in(reason);
+        !shown.is_empty() && shown.iter().all(|i| self.is_checked(*i))
+    }
+
+    /// The Kept branches the filter shows, grouped by why they are kept,
+    /// in the order the groups first come up.
+    pub fn kept_groups(&self) -> Vec<(&str, Vec<&str>)> {
+        let Some(Ok(plan)) = &self.plan else {
+            return Vec::new();
+        };
+        let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (name, why) in &plan.kept {
+            if !self.shows(Some(name), None) {
+                continue;
+            }
+            match groups.iter_mut().find(|(w, _)| w == why) {
+                Some((_, names)) => names.push(name),
+                None => groups.push((why, vec![name])),
+            }
+        }
+        groups
     }
 
     /// What the list says instead of rows, given whether any row of any
@@ -178,14 +206,14 @@ impl Project {
         }
     }
 
-    /// Check (or uncheck) every shown candidate; hidden ones keep theirs.
-    pub(super) fn check_shown_slash(&mut self, on: bool) {
+    /// Check (or uncheck) every shown candidate, or those of one group
+    /// (`reason`); hidden ones keep theirs.
+    pub(super) fn check_shown_slash(&mut self, reason: Option<Reason>, on: bool) {
         let Some(view) = &mut self.slash else { return };
         if view.running {
             return;
         }
-        let shown: Vec<usize> = view.shown().into_iter().map(|(i, _)| i).collect();
-        for i in shown {
+        for i in view.shown_in(reason) {
             if let Some(check) = view.checked.get_mut(i) {
                 *check = on;
             }
@@ -413,13 +441,13 @@ mod tests {
 
         // Unchecking the shown rows leaves the hidden ones as they were.
         project.apply(Action::SetSlashFilter("omega".to_owned()));
-        assert!(project.slash.as_ref().unwrap().all_shown_checked());
-        project.apply(Action::CheckShownSlash(false));
+        assert!(project.slash.as_ref().unwrap().all_shown_checked(None));
+        project.apply(Action::CheckShownSlash(None, false));
         assert!(rows(&project).1.is_empty());
         project.apply(Action::SetSlashFilter(String::new()));
         assert_eq!(rows(&project).1, ["alpha-fix", "beta"]);
         project.apply(Action::SetSlashFilter("omega".to_owned()));
-        project.apply(Action::CheckShownSlash(true));
+        project.apply(Action::CheckShownSlash(None, true));
 
         // Clearing the filter brings the hidden checks back.
         project.apply(Action::SetSlashFilter(String::new()));
@@ -478,6 +506,68 @@ mod tests {
             view.empty_note(false).as_deref(),
             Some("Nothing matches 'xyz'.")
         );
+    }
+
+    /// Each group's link checks or unchecks only that group's shown rows,
+    /// and Kept groups its branches by why they are kept.
+    #[test]
+    fn groups_check_on_their_own_and_kept_is_grouped() {
+        let candidate = |reason, branch: &str, suggested| Candidate {
+            reason,
+            branch: Some(branch.to_owned()),
+            target: None,
+            worktree: None,
+            suggested,
+        };
+        let kept = |name: &str, why: &str| (name.to_owned(), why.to_owned());
+        let plan = Plan {
+            candidates: vec![
+                candidate(Reason::Merged, "done", true),
+                candidate(Reason::NoCommitsYet, "new-a", false),
+                candidate(Reason::NoCommitsYet, "new-b", false),
+                candidate(Reason::NeverPushed, "idea", false),
+            ],
+            kept: vec![
+                kept("main", "protected name"),
+                kept("wip", "its worktree has uncommitted changes"),
+                kept("release/1", "protected name"),
+            ],
+            ..Default::default()
+        };
+        let checked = plan.candidates.iter().map(|c| c.suggested).collect();
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", "main"]);
+        let mut project = open(tmp.path());
+        project.slash = Some(SlashView {
+            plan: Some(Ok(plan)),
+            checked,
+            filter: String::new(),
+            running: false,
+            outcome: None,
+        });
+        let new = Some(Reason::NoCommitsYet);
+        fn view(p: &Project) -> &SlashView {
+            p.slash.as_ref().unwrap()
+        }
+        assert!(!view(&project).all_shown_checked(new));
+        project.apply(Action::CheckShownSlash(new, true));
+        assert!(view(&project).all_shown_checked(new));
+        assert!(!view(&project).all_shown_checked(Some(Reason::NeverPushed)));
+        assert_eq!(view(&project).chosen_indexes(), [0, 1, 2]);
+        project.apply(Action::CheckShownSlash(Some(Reason::Merged), false));
+        assert_eq!(view(&project).chosen_indexes(), [1, 2]);
+        let mut view = project.slash.take().unwrap();
+
+        assert_eq!(
+            view.kept_groups(),
+            [
+                ("protected name", vec!["main", "release/1"]),
+                ("its worktree has uncommitted changes", vec!["wip"]),
+            ]
+        );
+        view.filter = "rel".to_owned();
+        assert_eq!(view.kept_groups(), [("protected name", vec!["release/1"])]);
+        assert!(view.shown_in(new).is_empty());
     }
 
     /// Saved as before, when the id was a hex string.

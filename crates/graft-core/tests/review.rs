@@ -256,6 +256,7 @@ fn a_moved_file_shows_as_a_rename() {
         &Source::Base(r.merge_base),
         "b.txt",
         Some("a.txt"),
+        diff::Whitespace::Show,
         |_, _| true,
         |_, _| false,
     )

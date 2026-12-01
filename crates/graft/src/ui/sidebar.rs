@@ -710,6 +710,7 @@ fn branch_menu(
             },
         })),
     );
+    branch_menu::favorite_item(ui, project, name, actions);
     ui.separator();
     if ui.button("Copy name").clicked() {
         ui.ctx().copy_text(name.to_owned());
@@ -791,6 +792,7 @@ fn remote_branch_menu(
             }),
         })),
     );
+    branch_menu::favorite_item(ui, project, &branch.name, actions);
     ui.separator();
     if ui.button("Copy name").clicked() {
         ui.ctx().copy_text(branch.name.clone());
