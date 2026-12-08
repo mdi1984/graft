@@ -1235,13 +1235,30 @@ mod tests {
         // A commit made while it ran: its message is not put in. The command
         // says "started" once Graft has read the staged changes and answers
         // only once the test creates "go", after the commit ended.
-        let script = tmp.path().join("slow.cmd");
-        std::fs::write(
-            &script,
-            "@echo off\r\necho.> \"%~dp0started\"\r\n:wait\r\nif exist \"%~dp0go\" goto done\r\n\
-             ping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho Late message\r\n",
-        )
-        .unwrap();
+        #[cfg(windows)]
+        let script = {
+            let script = tmp.path().join("slow.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\necho.> \"%~dp0started\"\r\n:wait\r\nif exist \"%~dp0go\" goto done\r\n\
+                 ping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho Late message\r\n",
+            )
+            .unwrap();
+            script
+        };
+        #[cfg(unix)]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = tmp.path().join("slow.sh");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\ndir=$(dirname \"$0\")\n: > \"$dir/started\"\n\
+                 while [ ! -e \"$dir/go\" ]; do sleep 0.2; done\necho Late message\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
         let slow = crate::settings::Settings {
             ai_command: format!("\"{}\"", script.display()),
             ..settings.clone()

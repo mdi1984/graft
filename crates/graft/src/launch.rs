@@ -177,6 +177,10 @@ fn run_ide(path: &Path, command: &str) -> bool {
 /// for the IDE) in `dir`, with `input` on its stdin; its stdout. Fails when
 /// it cannot start, exits with an error (saying what it printed), or takes
 /// longer than `timeout` (it is stopped then).
+#[cfg_attr(
+    not(windows),
+    expect(clippy::drop_non_drop, reason = "no job outside Windows yet")
+)]
 pub fn run_with_input(
     command: &str,
     dir: &Path,
@@ -397,11 +401,13 @@ fn split_command(command: &str) -> Vec<String> {
     words
 }
 
-/// The program file for `name`: a path as given, or the first match on PATH
-/// with one of the `PATHEXT` extensions (`code` -> `code.cmd`). The current
-/// folder is never searched.
+/// The program file for `name`: a path as given, or the first match on PATH,
+/// on Windows with one of the `PATHEXT` extensions (`code` -> `code.cmd`).
+/// The current folder is never searched.
 fn find_program(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
     let exts = path_exts();
+    #[cfg(windows)]
     let resolve = |base: &Path| -> Option<PathBuf> {
         if base.extension().is_some() && base.is_file() {
             return Some(base.to_path_buf());
@@ -412,6 +418,14 @@ fn find_program(name: &str) -> Option<PathBuf> {
             let file = PathBuf::from(file);
             file.is_file().then_some(file)
         })
+    };
+    // Elsewhere programs have no extension to add: a program is a file
+    // that may be run.
+    #[cfg(not(windows))]
+    let resolve = |base: &Path| -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(base).ok()?;
+        (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then(|| base.to_path_buf())
     };
     let given = Path::new(name);
     if given.is_absolute() || given.components().count() > 1 {
@@ -525,6 +539,26 @@ mod tests {
         let found = find_program(without_ext.to_str().unwrap()).expect("found with PATHEXT");
         assert_eq!(lower(&found), lower(&script));
         assert_eq!(find_program(script.to_str().unwrap()), Some(script));
+    }
+
+    /// A bare name is looked up on PATH; a path is taken as given. Only a
+    /// file that may be run is a program.
+    #[cfg(unix)]
+    #[test]
+    fn programs_are_found_on_path_or_as_given_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sh = find_program("sh").expect("sh is on PATH");
+        assert!(sh.ends_with("sh") && sh.is_absolute(), "{sh:?}");
+        assert_eq!(find_program("graft-no-such-program"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tool");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let given = script.to_str().unwrap();
+        assert_eq!(find_program(given), None, "not executable yet");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_program(given), Some(script.clone()));
+        assert_eq!(find_program(dir.path().to_str().unwrap()), None, "a folder");
     }
 
     /// A file name with `&` in it must reach a `.cmd` IDE launcher as one

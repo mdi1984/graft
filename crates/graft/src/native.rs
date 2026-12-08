@@ -3,7 +3,7 @@
 //! and small Win32 helpers.
 
 use egui::Color32;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::HasWindowHandle;
 
 /// Apply to the main window once it exists, with a `border` color.
 pub fn style_window(window: &impl HasWindowHandle, border: Color32) {
@@ -11,7 +11,7 @@ pub fn style_window(window: &impl HasWindowHandle, border: Color32) {
         return;
     };
     #[cfg(windows)]
-    if let RawWindowHandle::Win32(h) = handle.as_raw() {
+    if let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
         win::style(h.hwnd.get() as _, border);
     }
     #[cfg(not(windows))]

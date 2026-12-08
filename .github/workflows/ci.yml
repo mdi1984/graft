@@ -41,6 +41,25 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+  # Graft also builds on macOS, toward a Mac version (no package yet). Its
+  # own job, so "check" stays the one the branch ruleset requires.
+  check-macos:
+    runs-on: macos-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
   package:
     runs-on: windows-latest
     steps:

@@ -65,10 +65,7 @@ fn watch(
     roots: Vec<PathBuf>,
     on_change: impl Fn() + Send + 'static,
 ) -> Result<Debouncer<RecommendedWatcher, NoCache>> {
-    let mut filter = Filter {
-        roots: roots.clone(),
-        ignored: HashSet::new(),
-    };
+    let mut filter = Filter::new(roots.clone());
     // No file id cache: building it walks every file under the roots
     // (node_modules included), which took 38 s on a big repo. It only
     // serves rename tracking, which Graft does not need.
@@ -144,11 +141,26 @@ fn poll(roots: &[PathBuf], stop: &mpsc::Receiver<()>, on_change: &dyn Fn()) {
 
 struct Filter {
     roots: Vec<PathBuf>,
+    /// Each root with symlinks resolved, where that differs: macOS reports
+    /// changes under the real path (`/private/var/...` for `/var/...`).
+    real_roots: Vec<Option<PathBuf>>,
     /// Folders (root index, relative path) known to be gitignored.
     ignored: HashSet<(usize, PathBuf)>,
 }
 
 impl Filter {
+    fn new(roots: Vec<PathBuf>) -> Self {
+        let real_roots = roots
+            .iter()
+            .map(|root| std::fs::canonicalize(root).ok().filter(|real| real != root))
+            .collect();
+        Self {
+            roots,
+            real_roots,
+            ignored: HashSet::new(),
+        }
+    }
+
     fn relevant(&mut self, paths: &[&Path]) -> bool {
         // Worktree files to ask git about, with the root they are in.
         let mut unknown: Vec<(usize, PathBuf)> = Vec::new();
@@ -217,12 +229,20 @@ impl Filter {
         relevant
     }
 
-    /// The most specific watched root `path` is in, and the path relative to it.
+    /// The most specific watched root `path` is in, and the path relative to
+    /// it. `path` may name the root as given or with symlinks resolved.
     fn locate(&self, path: &Path) -> Option<(usize, PathBuf)> {
         self.roots
             .iter()
+            .zip(&self.real_roots)
             .enumerate()
-            .filter_map(|(i, root)| path.strip_prefix(root).ok().map(|rel| (i, rel)))
+            .filter_map(|(i, (root, real))| {
+                let rel = path
+                    .strip_prefix(root)
+                    .ok()
+                    .or_else(|| path.strip_prefix(real.as_ref()?).ok())?;
+                Some((i, rel))
+            })
             .min_by_key(|(_, rel)| rel.components().count())
             .map(|(i, rel)| (i, rel.to_path_buf()))
     }
@@ -338,16 +358,38 @@ mod tests {
         std::fs::write(root.join("target/debug/x.o"), "x").unwrap();
         std::fs::write(root.join("main.rs"), "x").unwrap();
 
-        let mut f = Filter {
-            roots: vec![root.clone()],
-            ignored: HashSet::new(),
-        };
+        let mut f = Filter::new(vec![root.clone()]);
         let build = root.join("target").join("debug").join("x.o");
         assert!(!f.relevant(&[build.as_path()]));
         assert!(f.ignored.contains(&(0, PathBuf::from("target"))));
         assert!(f.relevant(&[root.join("main.rs").as_path()]));
         assert!(!f.relevant(&[root.join(".git").join("objects").join("ab").as_path()]));
         assert!(f.relevant(&[root.join(".git").join("HEAD").as_path()]));
+    }
+
+    /// macOS reports a change under the real path of a root opened through
+    /// a symlink (`/var` is one to `/private/var`, where temp folders are).
+    #[cfg(unix)]
+    #[test]
+    fn changes_under_a_root_opened_through_a_symlink_are_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&real)
+            .output()
+            .unwrap();
+        assert!(git.status.success());
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = std::fs::canonicalize(&real).unwrap();
+
+        let mut f = Filter::new(vec![link.clone()]);
+        assert!(f.relevant(&[real.join("main.rs").as_path()]));
+        assert!(f.relevant(&[link.join("main.rs").as_path()]));
+        assert!(f.relevant(&[real.join(".git").join("HEAD").as_path()]));
+        assert!(!f.relevant(&[tmp.path().join("elsewhere.rs").as_path()]));
     }
 
     #[test]

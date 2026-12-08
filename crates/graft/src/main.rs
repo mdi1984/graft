@@ -78,9 +78,9 @@ fn main() -> eframe::Result {
             // Graft draws its own title bar (see ui::window_frame).
             .with_decorations(false)
             .with_icon(window_icon()),
-        // DirectX 12 through wgpu. With OpenGL, some drivers (Intel Arc)
-        // stalled for up to two seconds when the window was maximized or
-        // restored.
+        // DirectX 12 (Metal on macOS) through wgpu. With OpenGL, some
+        // drivers (Intel Arc) stalled for up to two seconds when the window
+        // was maximized or restored.
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -103,7 +103,7 @@ fn main() -> eframe::Result {
     result
 }
 
-/// Adjust egui's DirectX 12 setup.
+/// Adjust egui's wgpu setup.
 fn configure_gpu(options: &mut eframe::WgpuConfiguration) {
     let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup else {
         return;
@@ -111,9 +111,9 @@ fn configure_gpu(options: &mut eframe::WgpuConfiguration) {
     // A git GUI needs no dedicated GPU: on laptops with two, stay on the
     // integrated one and spare the battery.
     setup.power_preference = wgpu::PowerPreference::LowPower;
-    // The shader compiler that comes with Windows. The newer one is looked
-    // up by name, so a dxcompiler.dll in the working folder (a cloned
-    // repository, say) or on PATH would be loaded.
+    // DirectX 12: the shader compiler that comes with Windows. The newer
+    // one is looked up by name, so a dxcompiler.dll in the working folder
+    // (a cloned repository, say) or on PATH would be loaded.
     setup
         .instance_descriptor
         .backend_options

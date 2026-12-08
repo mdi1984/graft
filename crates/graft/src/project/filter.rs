@@ -136,13 +136,21 @@ mod tests {
             in_progress: None,
             recycle_bin: false,
         };
-        let agent = wt(r"C:\repos\agent-7", Some("feature/login"));
+        // A path as this system writes it.
+        let at = |name: &str| {
+            if cfg!(windows) {
+                format!(r"C:\repos\{name}")
+            } else {
+                format!("/repos/{name}")
+            }
+        };
+        let agent = wt(&at("agent-7"), Some("feature/login"));
         assert!(ListFilter::new("LOGIN").worktree(&agent));
         assert!(ListFilter::new("agent").worktree(&agent));
         assert!(!ListFilter::new("repos").worktree(&agent));
         let detached = ListFilter::new("detached");
-        assert!(detached.worktree(&wt(r"C:\repos\x", None)));
-        assert!(!detached.worktree(&wt(r"C:\repos\x", Some("main"))));
+        assert!(detached.worktree(&wt(&at("x"), None)));
+        assert!(!detached.worktree(&wt(&at("x"), Some("main"))));
     }
 
     #[test]

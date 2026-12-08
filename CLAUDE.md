@@ -64,6 +64,21 @@ These kept a 129-commit cleanup busy; follow them so it isn't needed again.
   WSL's git can be older (Ubuntu 24.04: 2.43), e.g. `checkout`/`reset` reject
   `--end-of-options`.
 
+## macOS
+Graft also builds and passes its tests on macOS (CI job `check-macos`), on
+the way to a Mac version; there is no Mac package yet. Keep both green:
+Windows-only code goes behind `cfg(windows)`, and tests that spell Windows
+paths (`C:\...`, `\\server\share`) do so only there.
+- wgpu draws with Metal there; programs on PATH have no extension, only an
+  execute bit (`launch::find_program`).
+- The Trash is used through NSFileManager, not Finder (no permission prompt).
+- File events name the real path: a repo opened through a symlink (`/var` is
+  one to `/private/var`) is matched by its resolved root too (`watch.rs`).
+- Still Windows-only (on macOS missing or failing): single instance, the job
+  that stops a command's children, opening a terminal or Explorer, the list
+  of files that would run (`launch::RUNNABLE`), font folders, the default
+  clone folder, the window frame, the updater.
+
 ## Product rules
 Promises the code doesn't make obvious; keep them when changing a feature.
 - Never fail silently: every git command shows in the console (Git output)
