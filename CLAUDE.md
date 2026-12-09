@@ -65,19 +65,28 @@ These kept a 129-commit cleanup busy; follow them so it isn't needed again.
   `--end-of-options`.
 
 ## macOS
-Graft also builds and passes its tests on macOS (CI job `check-macos`), on
-the way to a Mac version; there is no Mac package yet. Keep both green:
-Windows-only code goes behind `cfg(windows)`, and tests that spell Windows
-paths (`C:\...`, `\\server\share`) do so only there.
-- wgpu draws with Metal there; programs on PATH have no extension, only an
-  execute bit (`launch::find_program`).
+Graft also builds and passes its tests on macOS (CI job `check-macos`).
+`tools/package-macos.sh` makes `dist/Graft-X.Y.Z-mac-arm64.dmg` (Graft.app,
+signed; see the script for Developer ID signing and notarization). Keep both
+systems green: Windows-only code goes behind `cfg(windows)`, and tests that
+spell Windows paths (`C:\...`, `\\server\share`) do so only there.
+- wgpu draws with Metal; programs on PATH have no extension, only an execute
+  bit (`launch::find_program`).
+- Started from Finder or the Dock, Graft takes PATH from the login shell
+  (`native::take_login_shell_path`), so Homebrew tools and hooks work.
+- What macOS would run is never opened with its default program: bundles
+  (`.app`, `.pkg`, ...), `.command` and any file with an execute bit
+  (`launch::MAC_RUNNABLE`, `would_run`).
 - The Trash is used through NSFileManager, not Finder (no permission prompt).
 - File events name the real path: a repo opened through a symlink (`/var` is
   one to `/private/var`) is matched by its resolved root too (`watch.rs`).
-- Still Windows-only (on macOS missing or failing): single instance, the job
-  that stops a command's children, opening a terminal or Explorer, the list
-  of files that would run (`launch::RUNNABLE`), font folders, the default
-  clone folder, the window frame, the updater.
+- Labels follow the system: Finder, Trash, Cmd, Option (`launch::FILE_MANAGER`,
+  `paths::RECYCLE_BIN`, `keys::COMMAND_KEY`); saved shortcuts read on both.
+- Never self-updating outside Windows (`update::SELF_UPDATING`): releases
+  carry a Windows program.
+- Still Windows-only: single instance (macOS keeps one app anyway), the job
+  that stops a command's children on timeout, the window frame (Windows-style
+  buttons top right).
 
 ## Product rules
 Promises the code doesn't make obvious; keep them when changing a feature.
