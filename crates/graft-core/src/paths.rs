@@ -56,6 +56,13 @@ pub fn folder_name(path: &Path) -> String {
         .unwrap_or_else(|| display(path))
 }
 
+/// The Recycle Bin as the system names it.
+pub const RECYCLE_BIN: &str = if cfg!(target_os = "macos") {
+    "Trash"
+} else {
+    "Recycle Bin"
+};
+
 /// Whether files deleted under `path` can go to the Recycle Bin. Windows
 /// has none inside WSL or on a network share, a mapped drive (`Z:`)
 /// included: deleting there is for good. Asks the file system which share

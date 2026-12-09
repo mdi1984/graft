@@ -1,8 +1,9 @@
-//! Starting other programs: the IDE, a terminal, Explorer, a file's default
-//! program. Paths and names come from repositories Graft does not control, so
-//! nothing here goes through `cmd /c` (which would read `&` or `%` in a path as
-//! commands), and a file Windows would run (`.exe`, `.bat`, `.lnk`, ...) is
-//! never handed to its default program.
+//! Starting other programs: the IDE, a terminal, Explorer (Finder on macOS),
+//! a file's default program. Paths and names come from repositories Graft
+//! does not control, so nothing here goes through `cmd /c` (which would read
+//! `&` or `%` in a path as commands), and a file the system would run
+//! (`.exe`, `.bat`, `.lnk`, on macOS `.app`, `.command` or any file that may be
+//! run, ...) is never handed to its default program.
 //!
 //! Launching looks at the disk and starts processes: it runs in background
 //! jobs (see `project::launch`), never on the UI thread.
@@ -70,16 +71,95 @@ const RUNNABLE: &[&str] = &[
     "search-ms",
 ];
 
+/// What macOS runs, installs or follows instead of opening it as a
+/// document. Many are bundles: folders that Finder and `open` run as one.
+const MAC_RUNNABLE: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "app",
+        "command",
+        "tool",
+        "terminal",
+        "workflow",
+        "wflow",
+        "action",
+        "shortcut",
+        "pkg",
+        "mpkg",
+        "dmg",
+        "prefpane",
+        "saver",
+        "scpt",
+        "scptd",
+        "applescript",
+        "jar",
+        "webloc",
+        "inetloc",
+        "fileloc",
+        "afploc",
+        "mobileconfig",
+        "configprofile",
+        "appex",
+        "xpc",
+        "kext",
+        "plugin",
+        "bundle",
+        "qlgenerator",
+        "mdimporter",
+        "service",
+        "osax",
+    ]
+} else {
+    &[]
+};
+
 /// Whether opening `path` with its default program would run something.
 pub fn is_runnable(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    RUNNABLE.iter().any(|r| r.eq_ignore_ascii_case(ext))
-        || path_exts()
-            .iter()
-            .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+    let listed = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            RUNNABLE
+                .iter()
+                .chain(MAC_RUNNABLE)
+                .any(|r| r.eq_ignore_ascii_case(ext))
+                || path_exts()
+                    .iter()
+                    .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(ext))
+        });
+    listed || may_run(path)
 }
+
+/// Whether `path` is a file with an execute bit: macOS runs one in Terminal
+/// when it is opened, whatever its name.
+fn may_run(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Whether handing `path` to its default program would run something: a
+/// runnable file, or on macOS a bundle (a folder such as `Tool.app`).
+fn would_run(path: &Path) -> bool {
+    if path.is_dir() {
+        cfg!(target_os = "macos") && is_runnable(path)
+    } else {
+        path.is_file() && is_runnable(path)
+    }
+}
+
+/// The file manager, as buttons and messages name it.
+pub const FILE_MANAGER: &str = if cfg!(target_os = "macos") {
+    "Finder"
+} else {
+    "Explorer"
+};
 
 fn path_exts() -> Vec<String> {
     std::env::var("PATHEXT")
@@ -93,33 +173,70 @@ fn path_exts() -> Vec<String> {
 /// Open a file with its default program, or a folder in Explorer. A file that
 /// would run goes to the IDE instead (or is shown in Explorer).
 pub fn open_path(path: &Path, ide_command: &str) -> io::Result<()> {
-    if path.is_file() && is_runnable(path) {
+    if would_run(path) {
         return open_in_ide(path, ide_command);
     }
     open::that_detached(path)
 }
 
-/// Open a folder in Explorer; anything that is not a folder is refused.
+/// Open a folder in Explorer; anything that is not a folder is refused. A
+/// folder macOS would run (`Tool.app`) is only shown.
 pub fn open_folder(dir: &Path) -> io::Result<()> {
     if !dir.is_dir() {
         return Err(not_a_folder());
+    }
+    if would_run(dir) {
+        return reveal(dir);
     }
     open::that_detached(dir)
 }
 
 /// Show `path` selected in an Explorer window.
 pub fn reveal(path: &Path) -> io::Result<()> {
-    let full = graft_core::paths::native(&path.to_string_lossy());
-    let mut arg = std::ffi::OsString::from("/select,");
-    arg.push(&full);
-    Command::new("explorer").arg(arg).spawn().map(drop)
+    #[cfg(target_os = "macos")]
+    {
+        mac_open(Command::new(MAC_OPEN).arg("-R").arg(path))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let full = graft_core::paths::native(&path.to_string_lossy());
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(&full);
+        Command::new("explorer").arg(arg).spawn().map(drop)
+    }
 }
 
-/// Open a terminal in `dir`: Windows Terminal if installed, else cmd.
+/// macOS's `open`, by its full path so no other program on PATH is taken.
+#[cfg(target_os = "macos")]
+const MAC_OPEN: &str = "/usr/bin/open";
+
+/// Run `open`, which only hands the request to macOS and returns.
+#[cfg(target_os = "macos")]
+fn mac_open(cmd: &mut Command) -> io::Result<()> {
+    let out = cmd.output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    Err(io::Error::other(format!("open failed: {}", said.trim())))
+}
+
+/// Open a terminal in `dir`: Windows Terminal if installed, else cmd; on
+/// macOS a Terminal window.
 pub fn open_terminal(dir: &Path) -> io::Result<()> {
     if !dir.is_dir() {
         return Err(not_a_folder());
     }
+    #[cfg(target_os = "macos")]
+    {
+        mac_open(Command::new(MAC_OPEN).args(["-a", "Terminal"]).arg(dir))
+    }
+    #[cfg(not(target_os = "macos"))]
+    open_windows_terminal(dir)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_windows_terminal(dir: &Path) -> io::Result<()> {
     // Windows Terminal reads `;` as "new tab"; `\;` is a plain semicolon.
     let escaped = dir.to_string_lossy().replace(';', "\\;");
     if Command::new("wt.exe")
@@ -149,7 +266,7 @@ pub fn open_in_ide(path: &Path, command: &str) -> io::Result<()> {
     if run_ide(path, command) {
         return Ok(());
     }
-    if path.is_file() && is_runnable(path) {
+    if would_run(path) {
         reveal(path)
     } else {
         open::that_detached(path)
@@ -559,6 +676,29 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(find_program(given), Some(script.clone()));
         assert_eq!(find_program(dir.path().to_str().unwrap()), None, "a folder");
+    }
+
+    /// What macOS runs when it is opened is never handed to its default
+    /// program: a bundle, a Terminal script, any file that may be run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_macos_would_run_is_not_opened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("Tool.app")).unwrap();
+        std::fs::create_dir(at("plain")).unwrap();
+        for file in ["build", "run.command", "notes.md"] {
+            std::fs::write(at(file), "echo hi\n").unwrap();
+        }
+        assert!(would_run(&at("Tool.app")));
+        assert!(!would_run(&at("plain")));
+        assert!(would_run(&at("run.command")));
+        assert!(!would_run(&at("notes.md")));
+        assert!(!would_run(&at("build")));
+        std::fs::set_permissions(at("build"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(would_run(&at("build")));
     }
 
     /// A file name with `&` in it must reach a `.cmd` IDE launcher as one

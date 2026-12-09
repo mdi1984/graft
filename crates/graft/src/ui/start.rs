@@ -968,7 +968,8 @@ mod tests {
         let mut page = StartPage::new(PathBuf::from(PROJECTS));
         page.set_distros(vec!["Debian".into()]);
         assert_eq!(page.place, Place::Windows);
-        assert!(!page.clone_parent.starts_with('/'));
+        let default = page.show_path(&crate::settings::default_clone_parent());
+        assert_eq!(page.clone_parent, default);
     }
 
     #[test]

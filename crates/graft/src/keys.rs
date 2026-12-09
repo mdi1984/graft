@@ -497,7 +497,7 @@ impl Keymap {
         let m = shortcut.modifiers;
         if command.while_typing() && !(m.command || m.ctrl || m.alt) {
             return Some(format!(
-                "“{}” is used while typing, so its shortcut needs Ctrl or Alt.",
+                "“{}” is used while typing, so its shortcut needs {COMMAND_KEY} or {ALT_KEY}.",
                 command.label()
             ));
         }
@@ -594,15 +594,28 @@ fn consume_exact(input: &mut InputState, shortcut: KeyboardShortcut, repeat: boo
     hit
 }
 
-/// "Ctrl+Shift+S", "Space", "F5".
+/// The key that holds shortcuts (Ctrl; Cmd on macOS), as labels name it.
+pub const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+/// Alt (Option on macOS), as labels name it.
+pub const ALT_KEY: &str = if cfg!(target_os = "macos") {
+    "Option"
+} else {
+    "Alt"
+};
+
+/// "Ctrl+Shift+S" ("Cmd+Shift+S" on macOS), "Space", "F5".
 pub fn format(shortcut: KeyboardShortcut) -> String {
     let m = shortcut.modifiers;
     let mut parts = Vec::new();
     if m.command || m.ctrl {
-        parts.push("Ctrl");
+        parts.push(COMMAND_KEY);
     }
     if m.alt {
-        parts.push("Alt");
+        parts.push(ALT_KEY);
     }
     if m.shift {
         parts.push("Shift");
@@ -623,7 +636,8 @@ pub fn format(shortcut: KeyboardShortcut) -> String {
     parts.join("+")
 }
 
-/// The reverse of [`format`].
+/// The reverse of [`format`], on any system: settings may come from
+/// Windows or a Mac.
 pub fn parse(text: &str) -> Option<KeyboardShortcut> {
     let mut modifiers = Modifiers::NONE;
     let (mods, key) = match text.trim().rsplit_once('+') {
@@ -634,8 +648,8 @@ pub fn parse(text: &str) -> Option<KeyboardShortcut> {
     };
     for part in mods.split('+').filter(|p| !p.is_empty()) {
         match part.trim().to_ascii_lowercase().as_str() {
-            "ctrl" => modifiers |= Modifiers::COMMAND,
-            "alt" => modifiers |= Modifiers::ALT,
+            "ctrl" | "cmd" | "command" => modifiers |= Modifiers::COMMAND,
+            "alt" | "option" | "opt" => modifiers |= Modifiers::ALT,
             "shift" => modifiers |= Modifiers::SHIFT,
             _ => return None,
         }
@@ -675,9 +689,18 @@ mod tests {
             let shortcut = command.default_shortcut().unwrap();
             assert_eq!(parse(&format(shortcut)), Some(shortcut), "{command:?}");
         }
-        assert_eq!(format(ctrl_shift(Key::S).unwrap()), "Ctrl+Shift+S");
-        assert_eq!(format(ctrl(Key::Comma).unwrap()), "Ctrl+,");
+        assert_eq!(
+            format(ctrl_shift(Key::S).unwrap()),
+            format!("{COMMAND_KEY}+Shift+S")
+        );
+        assert_eq!(
+            format(ctrl(Key::Comma).unwrap()),
+            format!("{COMMAND_KEY}+,")
+        );
         assert_eq!(parse("ctrl + shift + s"), ctrl_shift(Key::S));
+        // Saved on the other system.
+        assert_eq!(parse("Cmd+Shift+S"), ctrl_shift(Key::S));
+        assert_eq!(parse("Option+F5"), parse("Alt+F5"));
         assert_eq!(parse("Hyper+S"), None);
     }
 
@@ -764,7 +787,7 @@ mod tests {
         });
         let shortcut = recorded(&input).unwrap();
         assert_eq!(Some(shortcut), Command::UnstageAll.default_shortcut());
-        assert_eq!(format(shortcut), "Ctrl+Shift+S");
+        assert_eq!(format(shortcut), format!("{COMMAND_KEY}+Shift+S"));
         let keys = Keymap::default();
         assert_eq!(
             keys.conflict(Command::StageAll, shortcut),
@@ -789,7 +812,7 @@ mod tests {
         assert_eq!(
             keys.refusal(Command::Refresh, ctrl(Key::S).unwrap())
                 .unwrap(),
-            "Ctrl+S is already used for “Stage all”. Change that first."
+            format!("{COMMAND_KEY}+S is already used for “Stage all”. Change that first.")
         );
     }
 

@@ -34,6 +34,8 @@ fn main() -> eframe::Result {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    #[cfg(target_os = "macos")]
+    native::take_login_shell_path();
 
     // `graft <folder>…` opens those folders as projects.
     let mut folders: Vec<std::path::PathBuf> =

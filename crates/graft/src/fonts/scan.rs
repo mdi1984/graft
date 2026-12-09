@@ -30,11 +30,18 @@ impl Family {
     }
 }
 
-/// Every family in Windows' font folders (for all users and the current
+/// Every family in the system's font folders (for all users and the current
 /// user), sorted by name. Files that can't be read are skipped. Reads many
 /// files: run it as a job.
 pub fn scan() -> Vec<Family> {
     let mut dirs = Vec::new();
+    if cfg!(target_os = "macos") {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+    }
     if let Some(windows) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
         dirs.push(PathBuf::from(windows).join("Fonts"));
     }

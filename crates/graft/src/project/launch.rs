@@ -1,5 +1,5 @@
 //! Starting other programs from a project: a file's default program,
-//! Explorer, a terminal, the IDE. Each start runs in a job (it looks at the
+//! Explorer (Finder on macOS), a terminal, the IDE. Each start runs in a job (it looks at the
 //! disk, and the IDE command is waited for); a failure becomes a notice.
 
 use std::io;
@@ -34,9 +34,8 @@ impl Project {
     /// Show a file of the selected worktree in Explorer.
     pub(super) fn reveal_path(&mut self, path: &str) {
         let full = self.nav.worktree.join(path);
-        self.launch("Could not open Explorer".to_owned(), move || {
-            launch::reveal(&full)
-        });
+        let failed = format!("Could not open {}", launch::FILE_MANAGER);
+        self.launch(failed, move || launch::reveal(&full));
     }
 
     pub(super) fn open_folder(&mut self, dir: PathBuf) {

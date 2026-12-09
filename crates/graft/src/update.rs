@@ -26,6 +26,10 @@ const LATEST: &str = "https://api.github.com/repos/mdi1984/graft/releases/latest
 /// updater against a local server.
 const LATEST_OVERRIDE: &str = "GRAFT_UPDATE_URL";
 const ASSET: &str = "graft-x64.exe";
+/// Whether this build updates itself. Releases carry programs for Windows
+/// only: anywhere else, installing one would replace Graft with a program
+/// that can't run there.
+pub const SELF_UPDATING: bool = cfg!(windows);
 const SUMS: &str = "SHA256SUMS.txt";
 /// No Graft build comes near this; anything bigger is not a Graft build.
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
@@ -78,7 +82,7 @@ struct GithubAsset {
 /// Whether Graft checks on its own at start. Builds for development don't,
 /// unless they are pointed at a test server.
 pub fn check_on_start() -> bool {
-    !cfg!(debug_assertions) || std::env::var_os(LATEST_OVERRIDE).is_some()
+    SELF_UPDATING && (!cfg!(debug_assertions) || std::env::var_os(LATEST_OVERRIDE).is_some())
 }
 
 /// The latest published release.
@@ -164,6 +168,7 @@ pub enum Installed {
 /// Download `release` and check it. A Graft installed by the setup program
 /// gets the new setup; any other has its program file replaced.
 pub fn install(release: &Release) -> Result<Installed> {
+    anyhow::ensure!(SELF_UPDATING, "This build of Graft doesn't update itself");
     let exe = std::env::current_exe().context("Could not find Graft's own program file")?;
     if let Some(url) = &release.setup
         && installed::by_setup(installed::KEY, &exe)
@@ -710,5 +715,26 @@ mod tests {
         replace(&exe, b"newer").unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"newer");
         assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"new");
+    }
+
+    /// Releases carry Windows programs: a build for anywhere else neither
+    /// checks on its own nor installs one, which would replace Graft with
+    /// a program that can't run there.
+    #[cfg(not(windows))]
+    #[test]
+    fn only_windows_builds_update_themselves() {
+        assert!(!check_on_start());
+        let release = Release {
+            version: "99.0.0".to_owned(),
+            page: String::new(),
+            exe: "http://127.0.0.1:9/graft-x64.exe".to_owned(),
+            sums: "http://127.0.0.1:9/SHA256SUMS.txt".to_owned(),
+            setup: None,
+        };
+        let error = install(&release).unwrap_err();
+        assert!(
+            error.to_string().contains("doesn't update itself"),
+            "{error}"
+        );
     }
 }

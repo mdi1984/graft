@@ -566,7 +566,10 @@ fn worktree_menu(ui: &mut Ui, wt: &Worktree, can: &Can, actions: &mut Actions) {
         }
         return;
     }
-    if ui.button("Show in Explorer").clicked() {
+    if ui
+        .button(format!("Show in {}", crate::launch::FILE_MANAGER))
+        .clicked()
+    {
         actions.push(Action::OpenFolder(wt.path.clone()));
         ui.close();
     }

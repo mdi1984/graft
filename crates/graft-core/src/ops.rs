@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::cli::Git;
 use crate::diff::{Chosen, Direction, FileDiff, Kind, Source, build_patch, chosen};
-use crate::paths::{display, has_recycle_bin};
+use crate::paths::{RECYCLE_BIN, display, has_recycle_bin};
 
 /// Stage whole files (including deletions).
 pub fn stage_paths(git: &Git, paths: &[String]) -> Result<()> {
@@ -83,7 +83,7 @@ pub fn discard_paths(git: &Git, tracked: &[String], untracked: &[String]) -> Res
         if has_recycle_bin(git.cwd()) {
             recycle_bin()
                 .delete_all(&files)
-                .context("move untracked files to the Recycle Bin")?;
+                .with_context(|| format!("move untracked files to the {RECYCLE_BIN}"))?;
         } else {
             for file in &files {
                 let deleted = if file.is_dir() {

@@ -42,7 +42,12 @@ pub fn show(ctx: &egui::Context, status: &Status, blocked: Option<&str>) -> Opti
             });
         });
         ui.add_space(4.0);
-        ui.label(RichText::new("An opinionated git client for Windows.").color(color::text()));
+        let tagline = if cfg!(windows) {
+            "An opinionated git client for Windows."
+        } else {
+            "An opinionated git client."
+        };
+        ui.label(RichText::new(tagline).color(color::text()));
         ui.label(
             RichText::new("MIT License")
                 .color(color::text_faint())
@@ -50,7 +55,16 @@ pub fn show(ctx: &egui::Context, status: &Status, blocked: Option<&str>) -> Opti
         );
 
         ui.add_space(10.0);
-        updates(ui, status, &restart, &mut action);
+        if update::SELF_UPDATING {
+            updates(ui, status, &restart, &mut action);
+        } else {
+            ui.label(
+                RichText::new(
+                    "This build doesn't update itself: a new version comes as a new download.",
+                )
+                .color(color::text_mid()),
+            );
+        }
 
         ui.add_space(4.0);
         let (github, close) = footer_row(

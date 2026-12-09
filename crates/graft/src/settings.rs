@@ -144,11 +144,19 @@ impl ThemeChoice {
     }
 }
 
-/// Where clones go when the user has not picked a folder yet.
+/// Where clones go when the user has not picked a folder yet: where Visual
+/// Studio puts them on Windows, `~/Developer` (Xcode's) elsewhere.
 pub fn default_clone_parent() -> std::path::PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(|home| std::path::PathBuf::from(home).join("source").join("repos"))
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\dev"))
+    use std::path::PathBuf;
+    if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+            .map(|home| PathBuf::from(home).join("source").join("repos"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\dev"))
+    } else {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Developer"))
+            .unwrap_or_else(|| PathBuf::from("/Users/Shared"))
+    }
 }
 
 #[cfg(test)]
