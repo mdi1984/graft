@@ -3,8 +3,11 @@
 # The release workflow runs this after each tagged release. Run it by hand
 # (Actions > Winget > Run workflow) to send an existing release again, for
 # example after a failed run.
-# Needs the secret WINGET_TOKEN: a classic token with the public_repo scope
-# from mdi1984, whose fork of microsoft/winget-pkgs carries the PR branch.
+# Needs the secret WINGET_TOKEN: a classic token from mdi1984, whose fork of
+# microsoft/winget-pkgs carries the PR branch, with the scopes public_repo and
+# workflow. The action syncs the fork first; without workflow that sync fails
+# whenever upstream changed a workflow file ("permissions to execute
+# UpdateRef"): then sync the fork on github.com and run this again.
 name: Winget
 
 on:

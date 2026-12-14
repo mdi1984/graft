@@ -121,7 +121,8 @@ main once checks pass.
   `graft-x64.exe` (stable name for the in-app updater) and `SHA256SUMS.txt`.
 - winget: the package is `mdi1984.Graft` (inno, per-user, depends on Git.Git).
   After publishing, the release workflow calls `winget.yml`, which opens the
-  PR to microsoft/winget-pkgs (winget-releaser/komac, secret `WINGET_TOKEN`).
+  PR to microsoft/winget-pkgs (winget-releaser/komac, secret `WINGET_TOKEN`:
+  classic token, scopes public_repo and workflow).
   Microsoft's bots and reviewers merge it, usually within days. To resend a
   release, run the Winget workflow by hand with its tag.
 - In-app updater (`update.rs`): a Graft installed by the setup (its uninstall
