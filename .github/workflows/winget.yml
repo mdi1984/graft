@@ -13,6 +13,9 @@ on:
       tag:
         type: string
         required: true
+    secrets:
+      WINGET_TOKEN:
+        required: true
   workflow_dispatch:
     inputs:
       tag:
@@ -35,7 +38,7 @@ jobs:
           if (-not $env:WINGET_TOKEN) {
             throw "The secret WINGET_TOKEN is missing, so winget cannot be updated."
           }
-      - uses: vedantmgoyal9/winget-releaser@v2
+      - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: mdi1984.Graft
           release-tag: ${{ inputs.tag }}

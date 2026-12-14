@@ -83,4 +83,5 @@ jobs:
     uses: ./.github/workflows/winget.yml
     with:
       tag: ${{ github.ref_name }}
-    secrets: inherit
+    secrets:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
