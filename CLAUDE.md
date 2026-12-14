@@ -129,9 +129,7 @@ main once checks pass.
   PR to microsoft/winget-pkgs (winget-releaser/komac, secret `WINGET_TOKEN`:
   classic token, scopes public_repo and workflow).
   Microsoft's bots and reviewers merge it, usually within days. komac copies
-  the dependencies from the latest version merged there. 1.1.0's winget PR
-  (#506036) lists `Microsoft.VCRedist.2015+.x64`, added by hand; if it is
-  merged, remove that line by hand from the next version's winget PR. To resend a
+  the dependencies from the latest version merged there. To resend a
   release, run the Winget workflow by hand with its tag.
 - In-app updater (`update.rs`): a Graft installed by the setup (its uninstall
   record names Graft's folder, see `installed.rs`) downloads the new setup
