@@ -119,6 +119,11 @@ main once checks pass.
   `Graft-X.Y.Z-x64.zip` (exe, LICENSE, README), `Graft-X.Y.Z-x64-setup.exe`
   (per-user Inno Setup installer from `installer/graft.iss`, used by winget),
   `graft-x64.exe` (stable name for the in-app updater) and `SHA256SUMS.txt`.
+- winget: the package is `mdi1984.Graft` (inno, per-user, depends on Git.Git).
+  After publishing, the release workflow calls `winget.yml`, which opens the
+  PR to microsoft/winget-pkgs (winget-releaser/komac, secret `WINGET_TOKEN`).
+  Microsoft's bots and reviewers merge it, usually within days. To resend a
+  release, run the Winget workflow by hand with its tag.
 - In-app updater (`update.rs`): a Graft installed by the setup (its uninstall
   record names Graft's folder, see `installed.rs`) downloads the new setup
   and runs it with `/SILENT /WAITPID=<pid> /LAUNCH="<exe>"`; a zip copy swaps
