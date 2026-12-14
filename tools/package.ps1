@@ -1,6 +1,7 @@
 # Package a release build into dist\: the zip, the setup program, the plain
 # exe the in-app updater downloads, and SHA256SUMS.txt over all of them.
-# Expects `cargo build --release -p graft` to have run. Needs Inno Setup 6.
+# Expects `cargo build --release -p graft` to have run. Needs Inno Setup 6
+# and the Visual Studio C++ build tools (dumpbin.exe, found via vswhere).
 #
 #   powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Version 1.2.3
 param(
