@@ -75,3 +75,13 @@ jobs:
         run: |
           gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist).FullName `
             --title "Graft $env:VERSION" --generate-notes --verify-tag
+
+  # Sends the published release to winget (see winget.yml). Not on a dry run.
+  winget:
+    needs: release
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/winget.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}

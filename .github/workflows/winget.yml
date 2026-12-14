@@ -1,0 +1,49 @@
+# Sends a published release to winget: komac (via winget-releaser) opens a
+# PR to microsoft/winget-pkgs that updates mdi1984.Graft to that version.
+# The release workflow runs this after each tagged release. Run it by hand
+# (Actions > Winget > Run workflow) to send an existing release again, for
+# example after a failed run.
+# Needs the secret WINGET_TOKEN: a classic token from mdi1984, whose fork of
+# microsoft/winget-pkgs carries the PR branch, with the scopes public_repo and
+# workflow. The action syncs the fork first; without workflow that sync fails
+# whenever upstream changed a workflow file ("permissions to execute
+# UpdateRef"): then sync the fork on github.com and run this again.
+name: Winget
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      WINGET_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to send to winget, for example v1.1.0
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  winget:
+    runs-on: windows-latest
+    steps:
+      - name: Check the token is set
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if (-not $env:WINGET_TOKEN) {
+            throw "The secret WINGET_TOKEN is missing, so winget cannot be updated."
+          }
+      - uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: mdi1984.Graft
+          release-tag: ${{ inputs.tag }}
+          installers-regex: '-x64-setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
