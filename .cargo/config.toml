@@ -1,0 +1,7 @@
+# Link the C runtime into graft.exe, so it runs on a Windows without the
+# Visual C++ Redistributable (VCRUNTIME140.dll). winget's test machine has
+# none, and the zip and graft-x64.exe can't install it either.
+# tools/package.ps1 checks the built exe and fails if it still needs one.
+# Note: a RUSTFLAGS environment variable replaces these flags.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

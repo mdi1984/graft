@@ -119,11 +119,19 @@ main once checks pass.
   `Graft-X.Y.Z-x64.zip` (exe, LICENSE, README), `Graft-X.Y.Z-x64-setup.exe`
   (per-user Inno Setup installer from `installer/graft.iss`, used by winget),
   `graft-x64.exe` (stable name for the in-app updater) and `SHA256SUMS.txt`.
+- graft.exe links the C runtime in (`+crt-static` in `.cargo/config.toml`), so
+  it runs without the Visual C++ Redistributable; winget's test machine has
+  none (1.1.0 failed there with "DLL not found"). `package.ps1` fails if the
+  exe still needs `VCRUNTIME140.dll` or similar. Don't set `RUSTFLAGS` for
+  release builds: it replaces that setting.
 - winget: the package is `mdi1984.Graft` (inno, per-user, depends on Git.Git).
   After publishing, the release workflow calls `winget.yml`, which opens the
   PR to microsoft/winget-pkgs (winget-releaser/komac, secret `WINGET_TOKEN`:
   classic token, scopes public_repo and workflow).
-  Microsoft's bots and reviewers merge it, usually within days. To resend a
+  Microsoft's bots and reviewers merge it, usually within days. komac copies
+  the dependencies from the last version: 1.1.0's manifest also lists
+  `Microsoft.VCRedist.2015+.x64` (added by hand to the winget PR); remove it
+  by hand from the first winget PR of a statically linked version. To resend a
   release, run the Winget workflow by hand with its tag.
 - In-app updater (`update.rs`): a Graft installed by the setup (its uninstall
   record names Graft's folder, see `installed.rs`) downloads the new setup

@@ -13,6 +13,23 @@ $dist = Join-Path $root 'dist'
 $pack = Join-Path $root 'target\pack'
 if (-not (Test-Path $exe)) { throw "No release build at $exe." }
 
+# graft.exe must run on a Windows without the Visual C++ Redistributable
+# (winget's test machine has none): .cargo/config.toml links the C runtime
+# in. A RUSTFLAGS variable or a new dependency can undo that, so check the
+# DLLs the exe actually loads.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$dumpbin = if (Test-Path $vswhere) {
+  & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+    -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+}
+if (-not $dumpbin) { throw 'dumpbin.exe not found: install the Visual Studio C++ build tools.' }
+$dlls = & $dumpbin /nologo /dependents $exe | ForEach-Object { $_.Trim() } | Where-Object { $_ -like '*.dll' }
+if ($LASTEXITCODE -ne 0 -or -not $dlls) { throw "dumpbin could not read the DLLs graft.exe needs." }
+$runtime = $dlls | Where-Object { $_ -match '^(vcruntime|msvcp|vcomp|concrt|ucrtbase|api-ms-win-crt-)' }
+if ($runtime) {
+  throw "graft.exe needs the Visual C++ runtime ($($runtime -join ', ')). Build without RUSTFLAGS so .cargo/config.toml links it in."
+}
+
 $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
 if (-not $iscc) { $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }
 if (-not (Test-Path $iscc)) { throw 'Inno Setup 6 is not installed (choco install innosetup).' }
