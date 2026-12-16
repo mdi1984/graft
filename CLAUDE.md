@@ -65,11 +65,12 @@ These kept a 129-commit cleanup busy; follow them so it isn't needed again.
   `--end-of-options`.
 
 ## macOS
-Graft also builds and passes its tests on macOS (CI job `check-macos`).
-`tools/package-macos.sh` makes `dist/Graft-X.Y.Z-mac-arm64.dmg` (Graft.app,
-signed; see the script for Developer ID signing and notarization). Keep both
-systems green: Windows-only code goes behind `cfg(windows)`, and tests that
-spell Windows paths (`C:\...`, `\\server\share`) do so only there.
+Windows comes first: a change for the Mac must not change what Windows does,
+and nothing about the Mac may hold up a Windows build or release. Both are
+built and tested on every commit (CI jobs `check`, `package` for Windows,
+`check-macos`, `package-macos`). Windows-only code goes behind `cfg(windows)`,
+and tests that spell Windows paths (`C:\...`, `\\server\share`) do so only
+there. `tools/package-macos.sh` makes `dist/Graft-X.Y.Z-mac-arm64.dmg`.
 - wgpu draws with Metal; programs on PATH have no extension, only an execute
   bit (`launch::find_program`).
 - Started from Finder or the Dock, Graft takes PATH from the login shell
@@ -147,6 +148,12 @@ main once checks pass.
   `Graft-X.Y.Z-x64.zip` (exe, LICENSE, README), `Graft-X.Y.Z-x64-setup.exe`
   (per-user Inno Setup installer from `installer/graft.iss`, used by winget),
   `graft-x64.exe` (stable name for the in-app updater) and `SHA256SUMS.txt`.
+- The Mac's disk image is built beside that (`macos.yml`) and added to the
+  release once it is published (`publish-macos`). It is signed and notarized
+  with Philipp Pendelin's Developer ID, from the `MACOS_*` secrets listed in
+  `macos.yml`; only pushes to main and version tags get them, and only the job
+  that signs, never one that compiles. Without them a release has no Mac
+  version, until "Re-run failed jobs".
 - graft.exe links the C runtime in (`+crt-static` in `.cargo/config.toml`), so
   it runs without the Visual C++ Redistributable; winget's test machine has
   none (1.1.0 failed there with "DLL not found"). `package.ps1` fails if the
@@ -167,5 +174,7 @@ main once checks pass.
   replaces (and an uninstall removes) the owner's install record. CI's
   package job runs the real setup-to-setup update.
 - `.github/workflows/ci.yml` checks fmt, clippy (-D warnings) and tests on
-  every PR and push to main, and builds the packages (artifact
-  `graft-packages`).
+  every PR and push to main, and builds the packages (artifacts
+  `graft-packages`, `graft-mac`). It also starts the built graft.exe and keeps
+  a picture of its window (`graft-window`): look at it after UI changes made
+  on a Mac.

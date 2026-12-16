@@ -1,0 +1,131 @@
+# Builds Graft.app and packs it into a disk image (artifact graft-mac). Called
+# by CI for every commit and by Release for a version tag; nothing here can
+# hold up or change the Windows build.
+#
+# Signed and notarized with Philipp Pendelin's Developer ID when these
+# repository secrets are passed in, else signed ad hoc (other Macs then ask
+# before opening it):
+#   MACOS_CERTIFICATE_P12       the "Developer ID Application" certificate with
+#                               its private key, exported as .p12, in base64
+#   MACOS_CERTIFICATE_PASSWORD  the password of that .p12
+#   MACOS_NOTARY_KEY            an App Store Connect API key (the .p8 file's
+#                               text, role Developer), for notarization
+#   MACOS_NOTARY_KEY_ID, MACOS_NOTARY_ISSUER   that key's id and issuer id
+name: macOS
+
+on:
+  workflow_call:
+    inputs:
+      must-sign:
+        description: Fail when a secret is missing, instead of signing ad hoc
+        type: boolean
+        default: false
+    secrets:
+      MACOS_CERTIFICATE_P12:
+        required: false
+      MACOS_CERTIFICATE_PASSWORD:
+        required: false
+      MACOS_NOTARY_KEY:
+        required: false
+      MACOS_NOTARY_KEY_ID:
+        required: false
+      MACOS_NOTARY_ISSUER:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Compiling runs code of every crate Graft uses, so no secret comes near it.
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: package
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build Graft.app
+        run: tools/package-macos.sh --app
+      # A tar, because artifacts forget which file may be run.
+      - name: Pack the app for the next job
+        run: tar -cf graft-app.tar -C dist mac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: graft-mac-unsigned
+          path: graft-app.tar
+          retention-days: 1
+
+  image:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: graft-mac-unsigned
+      - name: Unpack the app
+        run: mkdir -p dist && tar -xf graft-app.tar -C dist
+      - name: Load the signing key
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+          MUST_SIGN: ${{ inputs.must-sign }}
+        run: |
+          missing=""
+          for name in P12 P12_PASSWORD NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            if [ "$MUST_SIGN" = true ]; then
+              echo "::error::Secrets for signing the Mac version are missing:$missing (see macos.yml)."
+              exit 1
+            fi
+            echo "::notice::The Mac version is signed ad hoc: no signing secrets in this run."
+            exit 0
+          fi
+          # A keychain of its own, locked with a password nobody needs again.
+          keychain="$RUNNER_TEMP/graft-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf %s "$P12" | base64 --decode > "$RUNNER_TEMP/graft.p12"
+          security import "$RUNNER_TEMP/graft.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/graft.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')"
+          if [ -z "$identity" ]; then
+            echo "::error::MACOS_CERTIFICATE_P12 holds no valid Developer ID Application certificate with its key."
+            exit 1
+          fi
+          (umask 077 && printf '%s\n' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8")
+          {
+            echo "GRAFT_SIGN_IDENTITY=$identity"
+            echo "GRAFT_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+            echo "GRAFT_NOTARY_KEY_ID=$NOTARY_KEY_ID"
+            echo "GRAFT_NOTARY_ISSUER=$NOTARY_ISSUER"
+          } >> "$GITHUB_ENV"
+      - name: Sign, pack and notarize
+        run: tools/package-macos.sh --image
+      - name: Remove the signing key
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/graft.p12"
+          security delete-keychain "$RUNNER_TEMP/graft-signing.keychain-db" 2> /dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: graft-mac
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
