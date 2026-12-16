@@ -541,8 +541,15 @@ fn discarding_a_file_added_with_intent_keeps_its_content() {
     assert_eq!(sh(&dir, &["ls-files", "--", "intent.txt"]), "");
     assert!(status::load(&git).unwrap().entries.is_empty());
 
-    // It is in the Recycle Bin: put it back.
-    let here = std::fs::canonicalize(&dir).unwrap();
+    // It is in the Recycle Bin: put it back. The trash crate can't list
+    // macOS's Trash (and reading it needs Full Disk Access).
+    #[cfg(not(target_os = "macos"))]
+    put_back_intent_txt(&dir);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn put_back_intent_txt(dir: &std::path::Path) {
+    let here = std::fs::canonicalize(dir).unwrap();
     let named: Vec<_> = trash::os_limited::list()
         .unwrap()
         .into_iter()

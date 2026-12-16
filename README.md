@@ -5,7 +5,7 @@
 <h1 align="center">Graft</h1>
 
 <p align="center">
-  <b>An opinionated git client for Windows.</b><br>
+  <b>An opinionated git client for Windows, now also on the Mac.</b><br>
   Fast on big repositories, built around worktrees, and made for reviewing what your coding agents did.
 </p>
 
@@ -99,7 +99,7 @@ like `~/projects`. No `\\wsl.localhost\...` paths to type.
 - **Nothing destructive without asking.** Discard, reset --hard, delete and Slash ask first.
 - **Force push only as `--force-with-lease`.**
 - **No accounts, no cloud, no telemetry.** Graft talks to your remotes through git and nowhere else.
-- **Windows only.** It is a personal tool, tuned for one platform.
+- **Windows first.** It is a personal tool, tuned for Windows. The Mac version is built from the same code.
 
 ## Everyday git, of course
 Open, clone or create repositories as tabs (they reopen on start, scroll when there are many,
@@ -110,6 +110,8 @@ merge and rebase with Continue/Abort · tags · remotes · pull, push, fetch wit
 fetch · file history and blame · undo last commit · search everything with **Ctrl+K**.
 
 ## Install
+
+### Windows
 
 You need [Git for Windows](https://git-scm.com/download/win).
 
@@ -128,6 +130,14 @@ and start `graft.exe`. Graft checks for a new version when it starts and updates
 **Update** in the title bar, or open **About** (click the Graft icon). An installed Graft updates
 through the new setup, so Installed apps and winget show the right version. You can turn the check
 off in Settings.
+
+### macOS
+
+You need a Mac with Apple silicon, macOS 11 or newer, and git (`xcode-select --install`, or Homebrew's).
+
+From [Releases](https://github.com/mdi1984/graft/releases), open `Graft-<version>-mac-arm64.dmg` and drag
+Graft to Applications. Shortcuts use **Cmd** instead of **Ctrl**. The Mac version doesn't update itself
+yet: get the new disk image for a new version.
 
 ### Build from source
 

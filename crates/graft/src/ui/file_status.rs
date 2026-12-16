@@ -314,7 +314,10 @@ fn file_row(
             actions.push(Action::OpenPath(entry.path.clone()));
             ui.close();
         }
-        if ui.button("Show in Explorer").clicked() {
+        if ui
+            .button(format!("Show in {}", crate::launch::FILE_MANAGER))
+            .clicked()
+        {
             actions.push(Action::RevealPath(entry.path.clone()));
             ui.close();
         }

@@ -784,10 +784,12 @@ fn ai_section(ui: &mut Ui, form: &mut SettingsForm, view: &mut View) {
 
 fn updates_section(ui: &mut Ui, form: &mut SettingsForm, view: &mut View) {
     ui.horizontal(|ui| {
-        ui.checkbox(
-            &mut form.draft.check_updates,
-            "Check for a new version when Graft starts",
-        );
+        if crate::update::SELF_UPDATING {
+            ui.checkbox(
+                &mut form.draft.check_updates,
+                "Check for a new version when Graft starts",
+            );
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if button(ui, "About Graft", ButtonKind::Secondary, true).clicked() {
                 view.outcome = Outcome::About;
@@ -928,8 +930,12 @@ fn shortcuts_section(ui: &mut Ui, form: &mut SettingsForm, view: &mut View) {
     }
     hint(
         ui,
-        "Click a shortcut, then press the new keys (Esc cancels). Shortcuts without Ctrl or Alt \
-         don't fire while you type.",
+        &format!(
+            "Click a shortcut, then press the new keys (Esc cancels). Shortcuts without {} or {} \
+             don't fire while you type.",
+            keys::COMMAND_KEY,
+            keys::ALT_KEY
+        ),
     );
     if let Some(error) = &form.key_error {
         error_label(ui, error);

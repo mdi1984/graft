@@ -5,23 +5,28 @@
 //! The mutex is per Windows session; the pipe's name adds the session too,
 //! only this user may open it, and a second start only talks to a pipe whose
 //! server runs as this user in this session.
+//!
+//! Only on Windows so far: elsewhere every start runs on its own.
 
 use std::path::PathBuf;
 
 /// Development builds get their own names, so `cargo run` works next to an
 /// installed Graft.
+#[cfg(windows)]
 const NAME: &str = if cfg!(debug_assertions) {
     "Graft-dev"
 } else {
     "Graft"
 };
 /// No real message comes near this.
+#[cfg(windows)]
 const MAX_MESSAGE: u64 = 1024 * 1024;
 
 pub enum Start {
     /// This is the only Graft: run, and listen with [`listen`].
     First(Instance),
     /// A running Graft took over the folders; exit.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "only Windows forwards"))]
     Forwarded,
 }
 
@@ -66,19 +71,19 @@ pub fn listen(on_open: impl Fn(Vec<PathBuf>) + Send + Sync + 'static) {
     let _ = on_open;
 }
 
+#[cfg(windows)]
 fn user() -> String {
     std::env::var("USERNAME").unwrap_or_default()
 }
 
+#[cfg(windows)]
 fn pipe_name() -> String {
-    #[cfg(windows)]
     let session = win::session(std::process::id()).unwrap_or_default();
-    #[cfg(not(windows))]
-    let session = 0;
     format!(r"\\.\pipe\{NAME}-{}-{session}", user())
 }
 
 /// One absolute path per line; Windows paths can't contain line breaks.
+#[cfg(windows)]
 fn encode(folders: &[PathBuf]) -> Vec<u8> {
     let mut out = String::new();
     for folder in folders {
@@ -89,6 +94,7 @@ fn encode(folders: &[PathBuf]) -> Vec<u8> {
     out.into_bytes()
 }
 
+#[cfg(windows)]
 fn decode(bytes: &[u8]) -> Vec<PathBuf> {
     String::from_utf8_lossy(bytes)
         .lines()
@@ -456,7 +462,7 @@ mod win {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

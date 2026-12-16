@@ -56,6 +56,13 @@ pub fn folder_name(path: &Path) -> String {
         .unwrap_or_else(|| display(path))
 }
 
+/// The Recycle Bin as the system names it.
+pub const RECYCLE_BIN: &str = if cfg!(target_os = "macos") {
+    "Trash"
+} else {
+    "Recycle Bin"
+};
+
 /// Whether files deleted under `path` can go to the Recycle Bin. Windows
 /// has none inside WSL or on a network share, a mapped drive (`Z:`)
 /// included: deleting there is for good. Asks the file system which share
@@ -203,9 +210,13 @@ mod tests {
             r"\\wsl.localhost\Ubuntu\home\app"
         )));
         assert!(!recycle_bin_at(Path::new("//wsl$/Ubuntu/home/app")));
-        assert!(!recycle_bin_at(Path::new(r"\\server\share\app")));
-        // A mapped drive, as canonicalize resolves it.
-        assert!(!recycle_bin_at(Path::new(r"\\?\UNC\server\share\app")));
+        // Only Windows reads these as network shares.
+        #[cfg(windows)]
+        {
+            assert!(!recycle_bin_at(Path::new(r"\\server\share\app")));
+            // A mapped drive, as canonicalize resolves it.
+            assert!(!recycle_bin_at(Path::new(r"\\?\UNC\server\share\app")));
+        }
         // A folder on a local disk resolves to itself.
         let local = tempfile::tempdir().unwrap();
         assert!(has_recycle_bin(local.path()));
@@ -229,10 +240,15 @@ mod tests {
 
     #[test]
     fn folder_names() {
-        assert_eq!(folder_name(Path::new(r"C:\dev\graft")), "graft");
-        assert_eq!(
-            folder_name(Path::new(r"\\wsl.localhost\Ubuntu\home\app")),
-            "app"
-        );
+        #[cfg(windows)]
+        {
+            assert_eq!(folder_name(Path::new(r"C:\dev\graft")), "graft");
+            assert_eq!(
+                folder_name(Path::new(r"\\wsl.localhost\Ubuntu\home\app")),
+                "app"
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(folder_name(Path::new("/Users/me/dev/graft")), "graft");
     }
 }

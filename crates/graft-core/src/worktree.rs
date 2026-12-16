@@ -166,10 +166,14 @@ mod tests {
     #[test]
     fn default_paths() {
         assert_eq!(folder_for("/feature/x:y/"), "feature-x-y");
-        let p = default_path(Path::new(r"C:\dev\graft"), "feature/login page");
-        assert_eq!(
-            p,
-            PathBuf::from(r"C:\dev\graft.worktrees\feature-login-page")
+        #[cfg(windows)]
+        let (main, expected) = (
+            r"C:\dev\graft",
+            r"C:\dev\graft.worktrees\feature-login-page",
         );
+        #[cfg(not(windows))]
+        let (main, expected) = ("/dev/graft", "/dev/graft.worktrees/feature-login-page");
+        let p = default_path(Path::new(main), "feature/login page");
+        assert_eq!(p, PathBuf::from(expected));
     }
 }

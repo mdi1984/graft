@@ -85,3 +85,31 @@ jobs:
       tag: ${{ github.ref_name }}
     secrets:
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+
+  # The Mac version, beside the Windows release and never in its way: the
+  # disk image is added once that is published. If this fails, the release
+  # only lacks it; "Re-run failed jobs" adds it later.
+  macos:
+    uses: ./.github/workflows/macos.yml
+    with:
+      must-sign: ${{ github.event_name == 'push' }}
+    secrets:
+      MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+      MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+      MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+
+  publish-macos:
+    needs: [release, macos]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: graft-mac
+          path: dist
+      - name: Add the disk image to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"

@@ -34,6 +34,8 @@ fn main() -> eframe::Result {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    #[cfg(target_os = "macos")]
+    native::take_login_shell_path();
 
     // `graft <folder>…` opens those folders as projects.
     let mut folders: Vec<std::path::PathBuf> =
@@ -68,19 +70,20 @@ fn main() -> eframe::Result {
     });
 
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Graft")
-            .with_inner_size(app::WINDOW_SIZE)
-            // egui multiplies this by the saved zoom before Graft can say
-            // otherwise, so start small enough for any zoom to fit the
-            // screen; the app sets the real minimum on the first frame.
-            .with_min_inner_size(app::MIN_WINDOW_SIZE / settings::max_zoom_factor())
-            // Graft draws its own title bar (see ui::window_frame).
-            .with_decorations(false)
-            .with_icon(window_icon()),
-        // DirectX 12 through wgpu. With OpenGL, some drivers (Intel Arc)
-        // stalled for up to two seconds when the window was maximized or
-        // restored.
+        // Graft draws its own title bar.
+        viewport: ui::window_frame::without_title_bar(
+            egui::ViewportBuilder::default()
+                .with_title("Graft")
+                .with_inner_size(app::WINDOW_SIZE)
+                // egui multiplies this by the saved zoom before Graft can say
+                // otherwise, so start small enough for any zoom to fit the
+                // screen; the app sets the real minimum on the first frame.
+                .with_min_inner_size(app::MIN_WINDOW_SIZE / settings::max_zoom_factor())
+                .with_icon(window_icon()),
+        ),
+        // DirectX 12 (Metal on macOS) through wgpu. With OpenGL, some
+        // drivers (Intel Arc) stalled for up to two seconds when the window
+        // was maximized or restored.
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -103,7 +106,7 @@ fn main() -> eframe::Result {
     result
 }
 
-/// Adjust egui's DirectX 12 setup.
+/// Adjust egui's wgpu setup.
 fn configure_gpu(options: &mut eframe::WgpuConfiguration) {
     let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup else {
         return;
@@ -111,9 +114,9 @@ fn configure_gpu(options: &mut eframe::WgpuConfiguration) {
     // A git GUI needs no dedicated GPU: on laptops with two, stay on the
     // integrated one and spare the battery.
     setup.power_preference = wgpu::PowerPreference::LowPower;
-    // The shader compiler that comes with Windows. The newer one is looked
-    // up by name, so a dxcompiler.dll in the working folder (a cloned
-    // repository, say) or on PATH would be loaded.
+    // DirectX 12: the shader compiler that comes with Windows. The newer
+    // one is looked up by name, so a dxcompiler.dll in the working folder
+    // (a cloned repository, say) or on PATH would be loaded.
     setup
         .instance_descriptor
         .backend_options
@@ -131,6 +134,11 @@ fn configure_gpu(options: &mut eframe::WgpuConfiguration) {
 }
 
 fn window_icon() -> egui::IconData {
+    if cfg!(target_os = "macos") {
+        // None: the Dock then shows Graft.app's own icon, which has the
+        // margin and the sizes macOS wants.
+        return egui::IconData::default();
+    }
     eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/graft-256.png"))
         .expect("bundled icon is a valid PNG")
 }

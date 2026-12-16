@@ -391,15 +391,12 @@ mod tests {
     fn marker_paths_stay_inside_main() {
         assert!(is_inside("src/new.rs"));
         assert!(is_inside("a"));
-        for bad in [
-            "",
-            "../x",
-            "src/../../x",
-            r"C:\Windows\x",
-            r"\\server\share\x",
-            "/etc/x",
-            "./x",
-        ] {
+        for bad in ["", "../x", "src/../../x", "/etc/x", "./x"] {
+            assert!(!is_inside(bad), "{bad}");
+        }
+        // Elsewhere `\` is part of a file name, so these stay inside.
+        #[cfg(windows)]
+        for bad in [r"C:\Windows\x", r"\\server\share\x"] {
             assert!(!is_inside(bad), "{bad}");
         }
     }

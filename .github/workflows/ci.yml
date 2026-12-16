@@ -1,5 +1,6 @@
 # Checks every pull request and every push to main: format, lints, tests,
-# and that the release packages (zip, setup program) still build.
+# and that the release packages (zip, setup program, Mac disk image) still
+# build.
 name: CI
 
 on:
@@ -41,6 +42,25 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+  # The same checks for the Mac version. Their own job, so "check" (Windows)
+  # stays the one the branch ruleset requires.
+  check-macos:
+    runs-on: macos-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
   package:
     runs-on: windows-latest
     steps:
@@ -65,6 +85,37 @@ jobs:
           $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
           $version = ($meta.packages | Where-Object name -eq 'graft').version
           ./tools/package.ps1 -Version $version
+      # Tests draw no window, so open the real one: Graft must start, show
+      # this repository and stay up. Its picture is the artifact graft-window.
+      - name: Start Graft
+        shell: pwsh
+        run: |
+          $graft = Start-Process target\release\graft.exe -ArgumentList "`"$PWD`"" -PassThru
+          $name = Split-Path -Leaf $PWD
+          $until = (Get-Date).AddSeconds(90)
+          while ($graft.MainWindowTitle -notlike "$name*") {
+            if ($graft.HasExited) { throw "Graft ended while starting (exit code $($graft.ExitCode))." }
+            if ((Get-Date) -gt $until) { throw "Graft did not open the repository; its window says '$($graft.MainWindowTitle)'." }
+            Start-Sleep -Milliseconds 500
+            $graft.Refresh()
+          }
+          Start-Sleep -Seconds 5
+          $graft.Refresh()
+          if ($graft.HasExited -or -not $graft.Responding) { throw 'Graft opened its window, then ended or hung.' }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+          $picture.Save("$PWD\graft-window.png")
+          Stop-Process -InputObject $graft
+          $graft.WaitForExit()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: graft-window
+          path: graft-window.png
+          if-no-files-found: ignore
+          retention-days: 7
       # Install the setup just built, then update it the way Graft's updater
       # does, with a setup that says 99.0.0 (see update.rs).
       - name: Update a setup install
@@ -86,3 +137,14 @@ jobs:
           name: graft-packages
           path: dist/
           retention-days: 7
+
+  # The Mac version of every commit (artifact graft-mac). Only main's is
+  # signed with the Developer ID: a pull request never gets the secrets.
+  package-macos:
+    uses: ./.github/workflows/macos.yml
+    secrets:
+      MACOS_CERTIFICATE_P12: ${{ github.ref == 'refs/heads/main' && secrets.MACOS_CERTIFICATE_P12 || '' }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ github.ref == 'refs/heads/main' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+      MACOS_NOTARY_KEY: ${{ github.ref == 'refs/heads/main' && secrets.MACOS_NOTARY_KEY || '' }}
+      MACOS_NOTARY_KEY_ID: ${{ github.ref == 'refs/heads/main' && secrets.MACOS_NOTARY_KEY_ID || '' }}
+      MACOS_NOTARY_ISSUER: ${{ github.ref == 'refs/heads/main' && secrets.MACOS_NOTARY_ISSUER || '' }}

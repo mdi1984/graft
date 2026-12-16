@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::cli::Git;
 use crate::diff::{Chosen, Direction, FileDiff, Kind, Source, build_patch, chosen};
-use crate::paths::{display, has_recycle_bin};
+use crate::paths::{RECYCLE_BIN, display, has_recycle_bin};
 
 /// Stage whole files (including deletions).
 pub fn stage_paths(git: &Git, paths: &[String]) -> Result<()> {
@@ -54,6 +54,21 @@ fn has_head(git: &Git) -> Result<bool> {
     Ok(git.rev("HEAD")?.is_some())
 }
 
+/// The Recycle Bin (on macOS the Trash). On macOS through the file manager
+/// rather than by asking Finder, which needs the user's permission to
+/// control Finder and plays a sound.
+fn recycle_bin() -> trash::TrashContext {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut bin = trash::TrashContext::default();
+        bin.set_delete_method(DeleteMethod::NsFileManager);
+        bin
+    }
+    #[cfg(not(target_os = "macos"))]
+    trash::TrashContext::default()
+}
+
 /// Throw away unstaged changes. Tracked files go back to their staged (or
 /// committed) state; untracked files leave the index if they were added
 /// with intent (`add -N`), then go to the Recycle Bin, not oblivion. Where
@@ -66,7 +81,9 @@ pub fn discard_paths(git: &Git, tracked: &[String], untracked: &[String]) -> Res
         git.run_paths(&["rm", "--cached", "--ignore-unmatch", "-q"], untracked)?;
         let files: Vec<_> = untracked.iter().map(|p| git.cwd().join(p)).collect();
         if has_recycle_bin(git.cwd()) {
-            trash::delete_all(&files).context("move untracked files to the Recycle Bin")?;
+            recycle_bin()
+                .delete_all(&files)
+                .with_context(|| format!("move untracked files to the {RECYCLE_BIN}"))?;
         } else {
             for file in &files {
                 let deleted = if file.is_dir() {

@@ -4,6 +4,9 @@
 //!
 //! `cargo run -p icon-gen -- --preview out.png` instead draws every size on a
 //! dark and a light taskbar color, magnified so single pixels are visible.
+//!
+//! `cargo run -p icon-gen -- --iconset Graft.iconset` writes the PNGs of a
+//! macOS icon, for `iconutil -c icns` (see `tools/package-macos.sh`).
 
 use std::path::Path;
 
@@ -18,10 +21,12 @@ fn main() {
     let large = load(&dir.join("graft.svg"));
     let small = load(&dir.join("graft-small.svg"));
     let args: Vec<String> = std::env::args().collect();
-    if let [_, flag, out] = args.as_slice()
-        && flag == "--preview"
-    {
-        preview(&large, &small, Path::new(out));
+    if let [_, flag, out] = args.as_slice() {
+        match flag.as_str() {
+            "--preview" => preview(&large, &small, Path::new(out)),
+            "--iconset" => iconset(&large, &small, Path::new(out)),
+            _ => panic!("unknown option {flag}"),
+        }
         return;
     }
 
@@ -89,6 +94,43 @@ fn preview(large: &usvg::Tree, small: &usvg::Tree, out: &Path) {
         }
     }
     canvas.save_png(out).expect("write preview");
+    println!("wrote {}", out.display());
+}
+
+/// The PNGs of a macOS `.iconset`. macOS draws icons smaller than their
+/// canvas (a plate of 824 of 1024 px, room for its shadow), so the plate is
+/// drawn that size, centered.
+fn iconset(large: &usvg::Tree, small: &usvg::Tree, out: &Path) {
+    /// The SVG's plate spans 94 of its 100 units.
+    const PLATE: f32 = 0.94;
+    const MAC_PLATE: f32 = 824.0 / 1024.0;
+    std::fs::create_dir_all(out).expect("create the iconset folder");
+    for base in [16, 32, 128, 256, 512] {
+        for scale in [1, 2] {
+            let size = base * scale;
+            let drawn = size as f32 * MAC_PLATE / PLATE;
+            let tree = if drawn <= SMALL_MAX as f32 {
+                small
+            } else {
+                large
+            };
+            let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("pixmap");
+            let zoom = drawn / tree.size().width();
+            let inset = (size as f32 - drawn) / 2.0;
+            resvg::render(
+                tree,
+                tiny_skia::Transform::from_scale(zoom, zoom).post_translate(inset, inset),
+                &mut pixmap.as_mut(),
+            );
+            let name = match scale {
+                1 => format!("icon_{base}x{base}.png"),
+                _ => format!("icon_{base}x{base}@2x.png"),
+            };
+            pixmap
+                .save_png(out.join(name))
+                .expect("write an iconset PNG");
+        }
+    }
     println!("wrote {}", out.display());
 }
 

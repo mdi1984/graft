@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use graft_core::changes::FileChange;
 use graft_core::diff::{self, FileDiff, Gap, Source, Whitespace};
 use graft_core::ops::{self, LineOp};
-use graft_core::paths::same_path;
+use graft_core::paths::{RECYCLE_BIN, same_path};
 use graft_core::{EntryKind, FileList, Git, StatusEntry};
 
 use super::comments::{Pick, Side};
@@ -452,7 +452,7 @@ fn discard_question(recycle_bin: bool, files: &[FileKey]) -> Confirm {
         [one] if recycle_bin => (
             "Discard changes?".to_owned(),
             format!(
-                "{} is not tracked by git. It will be moved to the Recycle Bin.",
+                "{} is not tracked by git. It will be moved to the {RECYCLE_BIN}.",
                 one.path
             ),
             "Discard",
@@ -486,7 +486,7 @@ fn discard_question(recycle_bin: bool, files: &[FileKey]) -> Confirm {
             if !untracked.is_empty() {
                 let new = plural(untracked.len(), "new file", "new files");
                 lines.push(if recycle_bin {
-                    format!("{new} not tracked by git will be moved to the Recycle Bin.")
+                    format!("{new} not tracked by git will be moved to the {RECYCLE_BIN}.")
                 } else {
                     format!("{new} not tracked by git will be deleted permanently: {no_bin}")
                 });
@@ -1235,13 +1235,30 @@ mod tests {
         // A commit made while it ran: its message is not put in. The command
         // says "started" once Graft has read the staged changes and answers
         // only once the test creates "go", after the commit ended.
-        let script = tmp.path().join("slow.cmd");
-        std::fs::write(
-            &script,
-            "@echo off\r\necho.> \"%~dp0started\"\r\n:wait\r\nif exist \"%~dp0go\" goto done\r\n\
-             ping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho Late message\r\n",
-        )
-        .unwrap();
+        #[cfg(windows)]
+        let script = {
+            let script = tmp.path().join("slow.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\necho.> \"%~dp0started\"\r\n:wait\r\nif exist \"%~dp0go\" goto done\r\n\
+                 ping -n 2 127.0.0.1 >nul\r\ngoto wait\r\n:done\r\necho Late message\r\n",
+            )
+            .unwrap();
+            script
+        };
+        #[cfg(unix)]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = tmp.path().join("slow.sh");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\ndir=$(dirname \"$0\")\n: > \"$dir/started\"\n\
+                 while [ ! -e \"$dir/go\" ]; do sleep 0.2; done\necho Late message\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
         let slow = crate::settings::Settings {
             ai_command: format!("\"{}\"", script.display()),
             ..settings.clone()
@@ -1389,7 +1406,7 @@ mod tests {
         };
         let ask = |recycle_bin| discard_question(recycle_bin, std::slice::from_ref(&file));
         let local = ask(true);
-        assert!(local.body.contains("Recycle Bin"), "{}", local.body);
+        assert!(local.body.contains(RECYCLE_BIN), "{}", local.body);
         assert!(!local.body.contains("permanently"), "{}", local.body);
         let remote = ask(false);
         assert!(
@@ -1433,7 +1450,7 @@ mod tests {
         assert!(local.body.contains("… and 2 more"), "{}", local.body);
         assert!(local.body.contains("7 tracked files"), "{}", local.body);
         assert!(local.body.contains("1 new file "), "{}", local.body);
-        assert!(local.body.contains("Recycle Bin"), "{}", local.body);
+        assert!(local.body.contains(RECYCLE_BIN), "{}", local.body);
         assert_eq!(local.confirm_label, "Discard");
         let Action::Discard {
             tracked,
@@ -1730,7 +1747,7 @@ mod tests {
             "new.txt".to_owned(),
         ));
         let (confirm, _) = project.confirm.as_ref().unwrap();
-        assert!(confirm.body.contains("Recycle Bin"), "{}", confirm.body);
+        assert!(confirm.body.contains(RECYCLE_BIN), "{}", confirm.body);
     }
 
     fn porcelain(dir: &std::path::Path) -> String {
