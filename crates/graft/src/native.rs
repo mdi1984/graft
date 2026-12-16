@@ -14,8 +14,101 @@ pub fn style_window(window: &impl HasWindowHandle, border: Color32) {
     if let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
         win::style(h.hwnd.get() as _, border);
     }
+    #[cfg(target_os = "macos")]
+    if let raw_window_handle::RawWindowHandle::AppKit(h) = handle.as_raw() {
+        mac_window::keep(h);
+    }
     #[cfg(not(windows))]
     let _ = (handle, border);
+}
+
+/// Put macOS's window buttons on the line `y`, from the window's top. macOS
+/// moves them back when it lays out its title bar: call every frame.
+pub fn center_traffic_lights(y: f32) {
+    #[cfg(target_os = "macos")]
+    mac_window::center_lights(y.into());
+    #[cfg(not(target_os = "macos"))]
+    let _ = y;
+}
+
+/// Whether macOS moves the window when its title bar is dragged.
+pub fn let_window_move(movable: bool) {
+    #[cfg(target_os = "macos")]
+    mac_window::let_move(movable);
+    #[cfg(not(target_os = "macos"))]
+    let _ = movable;
+}
+
+#[cfg(target_os = "macos")]
+mod mac_window {
+    use std::cell::RefCell;
+
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSView, NSWindow, NSWindowButton};
+    use raw_window_handle::AppKitWindowHandle;
+
+    thread_local! {
+        /// The main window, on the main thread, where AppKit may be used.
+        static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+    }
+
+    /// The close button's distance from the window's left edge: a little
+    /// more than macOS's own, as the buttons sit lower than it puts them.
+    const LIGHTS_LEFT: f64 = 13.0;
+
+    pub fn keep(handle: AppKitWindowHandle) {
+        // SAFETY: the handle is the live view of the window eframe just
+        // made, on the main thread.
+        let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+        WINDOW.set(view.window());
+    }
+
+    pub fn let_move(movable: bool) {
+        WINDOW.with_borrow(|window| {
+            if let Some(window) = window
+                && window.isMovable() != movable
+            {
+                window.setMovable(movable);
+            }
+        });
+    }
+
+    pub fn center_lights(y: f64) {
+        WINDOW.with_borrow(|window| {
+            let Some(window) = window else { return };
+            let buttons = [
+                NSWindowButton::CloseButton,
+                NSWindowButton::MiniaturizeButton,
+                NSWindowButton::ZoomButton,
+            ]
+            .map(|b| window.standardWindowButton(b));
+            let Some(close) = &buttons[0] else { return };
+            // The buttons are in the title bar, which is in a container at
+            // the window's top. They only work inside it, so it becomes tall
+            // enough to have them in its middle.
+            // SAFETY: the views are alive; only their frames are read.
+            let Some(bar) = (unsafe { close.superview().and_then(|v| v.superview()) }) else {
+                return;
+            };
+            let mut frame = bar.frame();
+            let height = 2.0 * y;
+            if (frame.size.height - height).abs() > 0.1 {
+                frame.origin.y += frame.size.height - height;
+                frame.size.height = height;
+                bar.setFrame(frame);
+            }
+            let right = LIGHTS_LEFT - close.frame().origin.x;
+            for button in buttons.iter().flatten() {
+                let frame = button.frame();
+                let mut origin = frame.origin;
+                origin.x += right;
+                origin.y = (height - frame.size.height) / 2.0;
+                if right.abs() > 0.1 || (origin.y - frame.origin.y).abs() > 0.1 {
+                    button.setFrameOrigin(origin);
+                }
+            }
+        });
+    }
 }
 
 /// Color the window border, e.g. after a theme switch.

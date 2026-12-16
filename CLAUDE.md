@@ -84,9 +84,13 @@ spell Windows paths (`C:\...`, `\\server\share`) do so only there.
   `paths::RECYCLE_BIN`, `keys::COMMAND_KEY`); saved shortcuts read on both.
 - Never self-updating outside Windows (`update::SELF_UPDATING`): releases
   carry a Windows program.
+- The window keeps macOS's own frame without its title bar, so the traffic
+  lights are real; Graft only moves them level with the tabs, every frame
+  (`window_frame::NATIVE`, `native::mac_window`). macOS drags a window by
+  anything in its title bar: while the pointer is on a tab that is off.
 - Still Windows-only: single instance (macOS keeps one app anyway), the job
-  that stops a command's children on timeout, the window frame (Windows-style
-  buttons top right).
+  that stops a command's children on timeout. Cmd+Q quits without waiting
+  for a running operation (the close button does wait).
 
 ## Product rules
 Promises the code doesn't make obvious; keep them when changing a feature.

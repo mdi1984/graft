@@ -114,19 +114,26 @@ pub fn show(
     ui.allocate_rect(strip, Sense::hover());
     window_frame::drag_area(ui, strip);
 
-    let icon = Rect::from_center_size(pos2(full.left() + 22.0, mid), vec2(ICON, ICON));
-    super::icons::paint_app_icon(ui, icon);
-    if ui
-        .interact(
-            icon.expand(4.0),
-            ui.scope_id().with("about"),
-            Sense::click(),
-        )
-        .on_hover_text("About Graft")
-        .clicked()
-    {
-        action = Some(TabAction::OpenAbout);
-    }
+    let (room_left, room_right) = window_frame::button_room(ui.ctx());
+    // Mac windows have no icon of their own; About is in Settings there.
+    let tabs_left = if window_frame::NATIVE {
+        full.left() + room_left.max(ICON_GAP)
+    } else {
+        let icon = Rect::from_center_size(pos2(full.left() + 22.0, mid), vec2(ICON, ICON));
+        super::icons::paint_app_icon(ui, icon);
+        if ui
+            .interact(
+                icon.expand(4.0),
+                ui.scope_id().with("about"),
+                Sense::click(),
+            )
+            .on_hover_text("About Graft")
+            .clicked()
+        {
+            action = Some(TabAction::OpenAbout);
+        }
+        icon.right() + ICON_GAP
+    };
     let update_label = update.map(|v| {
         ui.painter().layout_no_wrap(
             format!("Update to {v}"),
@@ -135,7 +142,7 @@ pub fn show(
         )
     });
     let gear = Rect::from_center_size(
-        pos2(full.right() - window_frame::BUTTONS_WIDTH - 22.0, mid),
+        pos2(full.right() - room_right - 22.0, mid),
         vec2(BUTTON, BUTTON),
     );
     // "Update to 1.2.3" left of the settings button.
@@ -161,7 +168,7 @@ pub fn show(
             Item::Tab(_) => None,
         })
         .collect();
-    let left = icon.right() + ICON_GAP;
+    let left = tabs_left;
     let (.., buttons) = strip_buttons(0.0, mid, !tabs.is_empty());
     let right = pill.map_or(gear.left(), |p| p.left()) - 8.0;
     let room = (right - left - buttons).max(MIN_WIDTH);
