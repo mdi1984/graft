@@ -131,8 +131,17 @@ else
     set --
 fi
 if [ $# -gt 0 ]; then
-    # notarytool ends well even when Apple refuses: stapling then fails.
-    xcrun notarytool submit "$dmg" "$@" --wait --timeout 30m
+    # notarytool's own timeout starts after the upload; before that it can hang
+    # for good (an hour on CI, while connecting). So it is stopped from outside
+    # and tried again. It ends well even when Apple refuses: stapling then fails.
+    limit="${GRAFT_NOTARY_LIMIT:-1200}" # seconds for one try
+    for try in 1 2 3; do
+        perl -e 'alarm shift; exec @ARGV or die "$!\n"' "$limit" \
+            xcrun notarytool submit "$dmg" "$@" --wait --timeout 15m && break
+        [ "$try" -lt 3 ] || { echo "Apple's notary service did not answer" >&2; exit 1; }
+        echo "Notarization try $try failed or took over $limit seconds; trying again" >&2
+        sleep 10
+    done
     xcrun stapler staple "$dmg"
     spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 fi
