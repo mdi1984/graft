@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use graft_core::Oid;
 use graft_core::diff::Source;
+use graft_core::mechanical::{self, Mechanical};
 use graft_core::paths::same_path;
 use graft_core::review::{self, Review, ReviewFile};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,8 @@ pub struct ReviewState {
     /// The content ([`ReviewFile::content`]) each file had when it was last
     /// marked as viewed, by path: what a later version is compared with.
     pub last_viewed: BTreeMap<String, String>,
+    /// Paths of mechanical files the user unticked, to read them.
+    pub unticked: BTreeSet<String>,
     /// Notes per file path.
     pub notes: BTreeMap<String, String>,
     /// Comments on lines of the diff.
@@ -43,26 +46,33 @@ impl ReviewState {
             base,
             viewed,
             last_viewed,
+            unticked,
             notes,
             comments,
         } = self;
         base.is_none()
             && viewed.is_empty()
             && last_viewed.is_empty()
+            && unticked.is_empty()
             && notes.is_empty()
             && comments.is_empty()
     }
 
-    /// Mark or unmark `file` as viewed.
-    fn mark(&mut self, file: &ReviewFile, viewed: bool) {
+    /// Mark or unmark `file` as viewed; a `mechanical` one is viewed until
+    /// it is unmarked.
+    fn mark(&mut self, file: &ReviewFile, viewed: bool, mechanical: bool) {
         let (path, key) = (&file.change.path, file.viewed_key());
         if viewed {
             self.viewed.insert(key);
+            self.unticked.remove(path);
             if !file.content.is_empty() {
                 self.last_viewed.insert(path.clone(), file.content.clone());
             }
         } else {
             self.viewed.remove(&key);
+            if mechanical {
+                self.unticked.insert(path.clone());
+            }
             if self.last_viewed.get(path) == Some(&file.content) {
                 self.last_viewed.remove(path);
             }
@@ -168,8 +178,19 @@ impl Project {
     }
 
     pub fn is_viewed(&self, file: &ReviewFile) -> bool {
-        self.review_state()
-            .is_some_and(|s| s.viewed.contains(&file.viewed_key()))
+        let state = self.review_state();
+        state.is_some_and(|s| s.viewed.contains(&file.viewed_key()))
+            || (self.mechanical(file).is_some()
+                && !state.is_some_and(|s| s.unticked.contains(&file.change.path)))
+    }
+
+    /// Why nobody needs to read `file`, if Graft ticks such files off.
+    pub fn mechanical(&self, file: &ReviewFile) -> Option<Mechanical> {
+        if !self.settings.tick_mechanical {
+            return None;
+        }
+        let review = self.review.as_ref()?.review()?;
+        review.mechanical.get(&file.viewed_key()).copied()
     }
 
     /// The version of `file` viewed last, if it changed since and git still
@@ -234,6 +255,7 @@ impl Project {
                 };
                 let mut review = review::load(&git, &base, &rev)?;
                 review.viewed_versions = review::stored(&git, &seen)?;
+                review.mechanical = mechanical::find(&git, &review)?;
                 Ok(review)
             },
             move |p, result| p.on_review(ticket, readable(result)),
@@ -373,9 +395,10 @@ impl Project {
     /// Remember `files` as viewed (or not), and keep the versions viewed to
     /// compare later ones with.
     fn mark_viewed(&mut self, files: &[ReviewFile], viewed: bool) {
+        let mechanical: Vec<bool> = files.iter().map(|f| self.mechanical(f).is_some()).collect();
         let state = self.review_state_mut();
-        for file in files {
-            state.mark(file, viewed);
+        for (file, mechanical) in files.iter().zip(mechanical) {
+            state.mark(file, viewed, mechanical);
         }
         let paths: Vec<String> = files
             .iter()
@@ -838,6 +861,41 @@ mod tests {
         // Unmarked: nothing viewed to compare with any more.
         project.apply(Action::ToggleViewed("new.txt".to_owned()));
         assert_eq!(project.changed_since_viewed(&file), None);
+    }
+
+    /// Mechanical files count as viewed by themselves; one the user unticks
+    /// stays open, also when it changes, until it is ticked again.
+    #[test]
+    fn mechanical_files_tick_themselves_off() {
+        let (_dir, root) = feature_repo();
+        commit_file(&root, "package-lock.json");
+        let mut project = open(&root);
+        project.apply(Action::SetTab(Tab::Review));
+        wait(&mut project, "the review never loaded", review_loaded);
+        assert_eq!(viewed(&project), ["package-lock.json"]);
+        project.apply(Action::ToggleViewed("package-lock.json".to_owned()));
+        assert!(viewed(&project).is_empty());
+
+        std::fs::write(root.join("package-lock.json"), "newer\n").unwrap();
+        let content = |p: &Project| {
+            let file = p.review.as_ref()?.file("package-lock.json")?;
+            Some(file.content.clone())
+        };
+        let before = content(&project);
+        project.load_review();
+        wait(&mut project, "the change never showed", |p| {
+            review_loaded(p) && content(p) != before
+        });
+        assert!(viewed(&project).is_empty());
+        project.apply(Action::ToggleViewed("package-lock.json".to_owned()));
+        assert_eq!(viewed(&project), ["package-lock.json"]);
+
+        // Switched off, only what the user ticked counts.
+        project.apply(Action::ToggleViewed("package-lock.json".to_owned()));
+        project.review_state_mut().unticked.clear();
+        assert_eq!(viewed(&project), ["package-lock.json"]);
+        project.settings.tick_mechanical = false;
+        assert!(viewed(&project).is_empty());
     }
 
     /// Whether git has the current content of `name`.

@@ -419,29 +419,62 @@ fn file_list(ui: &mut Ui, project: &Project, review: &Review, actions: &mut Acti
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
+            let (mechanical, files): (Vec<&ReviewFile>, Vec<&ReviewFile>) = review
+                .files
+                .iter()
+                .partition(|f| project.mechanical(f).is_some());
             if folders {
-                file_tree(ui, project, review, selected, actions);
+                file_tree(ui, project, &files, selected, actions);
             } else {
-                for file in &review.files {
+                for file in files {
                     review_file_row(ui, project, file, selected, None, actions);
                 }
             }
+            mechanical_files(ui, project, &mechanical, selected, actions);
         });
+}
+
+/// The files Graft ticked off, below the others in both views.
+fn mechanical_files(
+    ui: &mut Ui,
+    project: &Project,
+    files: &[&ReviewFile],
+    selected: Option<&str>,
+    actions: &mut Actions,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let viewed = files.iter().filter(|f| project.is_viewed(f)).count();
+    ui.add_space(8.0);
+    let (open, _) = folder_row(
+        ui,
+        Id::unique(("review-mechanical", &project.root)),
+        "Ticked off by Graft",
+        theme::body(),
+        &format!("{viewed}/{}", files.len()),
+        FILE_INSET,
+        files
+            .iter()
+            .any(|f| selected == Some(f.change.path.as_str())),
+        false,
+    );
+    if open {
+        for file in files {
+            review_file_row(ui, project, file, selected, None, actions);
+        }
+    }
 }
 
 /// The files under their folders; a folded folder hides what is inside.
 fn file_tree(
     ui: &mut Ui,
     project: &Project,
-    review: &Review,
+    files: &[&ReviewFile],
     selected: Option<&str>,
     actions: &mut Actions,
 ) {
-    let paths: Vec<&str> = review
-        .files
-        .iter()
-        .map(|f| f.change.path.as_str())
-        .collect();
+    let paths: Vec<&str> = files.iter().map(|f| f.change.path.as_str()).collect();
     let mut folded: Option<usize> = None;
     for row in file_tree::rows(&paths) {
         if folded.is_some_and(|depth| row.depth() > depth) {
@@ -453,12 +486,12 @@ fn file_tree(
                 path,
                 name,
                 depth,
-                files,
+                files: range,
             } => {
-                let inside = &review.files[files.clone()];
+                let inside = &files[range.clone()];
                 let viewed = inside.iter().filter(|f| project.is_viewed(f)).count();
                 let all = viewed == inside.len();
-                let marked = selected.is_some_and(|s| paths[files].contains(&s));
+                let marked = selected.is_some_and(|s| paths[range].contains(&s));
                 let (open, rect) = folder_row(
                     ui,
                     Id::unique(("review-folder", &project.root, path)),
@@ -500,7 +533,7 @@ fn file_tree(
                 }
             }
             Row::File { index, depth } => {
-                let file = &review.files[index];
+                let file = files[index];
                 review_file_row(ui, project, file, selected, Some(depth), actions);
             }
         }
@@ -520,6 +553,8 @@ fn review_file_row(
     let viewed = project.is_viewed(file);
     let note = if project.changed_since_viewed(file).is_some() {
         Some("changed again")
+    } else if let Some(mechanical) = project.mechanical(file) {
+        Some(mechanical.label())
     } else if file.untracked {
         Some("untracked")
     } else if file.uncommitted {
@@ -961,8 +996,10 @@ mod tests {
             commits: 1,
             files: vec![file("dir/b.txt"), file("dir/c.txt")],
             viewed_versions: Default::default(),
+            mechanical: Default::default(),
         };
 
+        let files: Vec<&ReviewFile> = review.files.iter().collect();
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx, &crate::fonts::Loaded::default());
         theme::apply(&ctx, egui::ThemePreference::Dark);
@@ -977,7 +1014,7 @@ mod tests {
             let mut origin = pos2(0.0, 0.0);
             let output = ctx.run_ui(input, |ui| {
                 origin = ui.max_rect().min;
-                file_tree(ui, &project, &review, None, &mut actions);
+                file_tree(ui, &project, &files, None, &mut actions);
             });
             output.drop_without_applying_deltas();
             (actions.project, origin)
@@ -1041,6 +1078,7 @@ mod tests {
             commits: 12,
             files: Vec::new(),
             viewed_versions: Default::default(),
+            mechanical: Default::default(),
         };
 
         let ctx = egui::Context::default();

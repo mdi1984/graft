@@ -2,13 +2,14 @@
 //! base branch, including uncommitted and untracked files. That is what a pull
 //! request would show, plus the work that is not committed yet.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use anyhow::{Context, Result, bail};
 
 use crate::changes::{FileChange, between, count_lines, is_binary};
 use crate::cli::Git;
+use crate::mechanical::Mechanical;
 use crate::model::{Change, ORIGIN, Oid, RepoSnapshot, local_ref};
 use crate::paths::display;
 use crate::repo::in_progress;
@@ -43,6 +44,9 @@ pub struct Review {
     pub files: Vec<ReviewFile>,
     /// The file versions viewed earlier that git still has, see [`stored`].
     pub viewed_versions: HashSet<String>,
+    /// Files nobody needs to read, by [`ReviewFile::viewed_key`], see
+    /// [`crate::mechanical::find`].
+    pub mechanical: HashMap<String, Mechanical>,
 }
 
 impl Review {
@@ -173,6 +177,7 @@ pub fn load(git: &Git, base: &str, rev: &str) -> Result<Review> {
         commits,
         files,
         viewed_versions: HashSet::new(),
+        mechanical: HashMap::new(),
     })
 }
 
