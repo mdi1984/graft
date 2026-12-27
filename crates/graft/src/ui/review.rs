@@ -101,7 +101,9 @@ pub fn show(ui: &mut Ui, project: &mut Project, actions: &mut Actions) {
     let file = file.clone();
     // Side by side only helps when there is an old and a new version; then
     // it can be toggled.
-    let both_sides = !matches!(file.change.change, Change::Added | Change::Deleted);
+    let since = project.changed_since_viewed(&file).is_some()
+        && project.review.as_ref().is_some_and(|v| v.since_viewed);
+    let both_sides = since || !matches!(file.change.change, Change::Added | Change::Deleted);
     let split = both_sides.then(|| project.review.as_ref().is_none_or(|v| v.split));
     file_header(ui, project, wt, &file, split, actions);
     let path = file.change.path.as_str();
@@ -109,10 +111,16 @@ pub fn show(ui: &mut Ui, project: &mut Project, actions: &mut Actions) {
         .diff(DiffOwner::Review)
         .and_then(|d| d.diff.as_ref());
     // Copies: the comment panel below may change the comments.
+    let source = project.diff(DiffOwner::Review).map(|d| &d.key.source);
     let (placed, outdated): (Vec<_>, Vec<LineComment>) = match (diff, project.review_state()) {
         (Some(diff), Some(state)) => {
-            let (placed, outdated) =
-                comments::place(diff, state.comments.iter().filter(|c| c.path == path));
+            let here = state.comments.iter().filter(|c| c.path == path);
+            let (here, elsewhere): (Vec<_>, Vec<_>) =
+                here.partition(|c| source.is_some_and(|s| c.numbered_in(s)));
+            let (placed, mut outdated) = comments::place(diff, here);
+            // Comments on lines the base had show again with the whole
+            // change; those on lines of a version viewed earlier don't.
+            outdated.extend(elsewhere.into_iter().filter(|c| c.viewed.is_some()));
             (
                 placed.into_iter().map(|(at, c)| (at, c.clone())).collect(),
                 outdated.into_iter().cloned().collect(),
@@ -510,7 +518,9 @@ fn review_file_row(
 ) {
     let path = &file.change.path;
     let viewed = project.is_viewed(file);
-    let note = if file.untracked {
+    let note = if project.changed_since_viewed(file).is_some() {
+        Some("changed again")
+    } else if file.untracked {
         Some("untracked")
     } else if file.uncommitted {
         Some("uncommitted")
@@ -618,6 +628,27 @@ fn file_header(
                         let toggle = if split { "Unified" } else { "Side by side" };
                         if button(ui, toggle, ButtonKind::Secondary, true).clicked() {
                             actions.push(Action::ToggleReviewSplit);
+                        }
+                    }
+                    if project.changed_since_viewed(file).is_some() {
+                        let since = project.review.as_ref().is_some_and(|v| v.since_viewed);
+                        let (label, tip) = if since {
+                            (
+                                "All changes",
+                                "You see what changed since you viewed this file. Show \
+                                 everything the branch changes in it",
+                            )
+                        } else {
+                            (
+                                "New changes",
+                                "Show only what changed since you viewed this file",
+                            )
+                        };
+                        if button(ui, label, ButtonKind::Secondary, true)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            actions.push(Action::ToggleSinceViewed);
                         }
                     }
                     if let Some(view) = project.diff(DiffOwner::Review) {
@@ -929,6 +960,7 @@ mod tests {
             head,
             commits: 1,
             files: vec![file("dir/b.txt"), file("dir/c.txt")],
+            viewed_versions: Default::default(),
         };
 
         let ctx = egui::Context::default();
@@ -1008,6 +1040,7 @@ mod tests {
             head: wt.head.unwrap(),
             commits: 12,
             files: Vec::new(),
+            viewed_versions: Default::default(),
         };
 
         let ctx = egui::Context::default();

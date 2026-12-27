@@ -285,6 +285,9 @@ pub enum Action {
     },
     SetReviewBase(String),
     ToggleReviewSplit,
+    /// Show the whole change of a file viewed before, or only what changed
+    /// since.
+    ToggleSinceViewed,
     /// Pick a line of the review diff; `extend` grows the pick to it.
     PickLine {
         at: (usize, usize),
@@ -1206,6 +1209,7 @@ impl Project {
             } => self.set_viewed(&worktree, paths, viewed),
             Action::SetReviewBase(base) => self.set_review_base(base),
             Action::ToggleReviewSplit => self.toggle_review_split(),
+            Action::ToggleSinceViewed => self.toggle_since_viewed(),
             Action::PickLine { at, side, extend } => self.pick_line(at, side, extend),
             Action::SaveComment => self.save_comment(),
             Action::CancelComment => self.cancel_comment(),
