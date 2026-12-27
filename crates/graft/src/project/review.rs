@@ -8,7 +8,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use graft_core::Oid;
 use graft_core::diff::Source;
+use graft_core::mechanical::{self, Mechanical};
 use graft_core::paths::same_path;
 use graft_core::review::{self, Review, ReviewFile};
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,11 @@ pub struct ReviewState {
     pub base: Option<String>,
     /// [`ReviewFile::viewed_key`]s of files marked as viewed.
     pub viewed: BTreeSet<String>,
+    /// The content ([`ReviewFile::content`]) each file had when it was last
+    /// marked as viewed, by path: what a later version is compared with.
+    pub last_viewed: BTreeMap<String, String>,
+    /// Paths of mechanical files the user unticked, to read them.
+    pub unticked: BTreeSet<String>,
     /// Notes per file path.
     pub notes: BTreeMap<String, String>,
     /// Comments on lines of the diff.
@@ -38,10 +45,38 @@ impl ReviewState {
         let Self {
             base,
             viewed,
+            last_viewed,
+            unticked,
             notes,
             comments,
         } = self;
-        base.is_none() && viewed.is_empty() && notes.is_empty() && comments.is_empty()
+        base.is_none()
+            && viewed.is_empty()
+            && last_viewed.is_empty()
+            && unticked.is_empty()
+            && notes.is_empty()
+            && comments.is_empty()
+    }
+
+    /// Mark or unmark `file` as viewed; a `mechanical` one is viewed until
+    /// it is unmarked.
+    fn mark(&mut self, file: &ReviewFile, viewed: bool, mechanical: bool) {
+        let (path, key) = (&file.change.path, file.viewed_key());
+        if viewed {
+            self.viewed.insert(key);
+            self.unticked.remove(path);
+            if !file.content.is_empty() {
+                self.last_viewed.insert(path.clone(), file.content.clone());
+            }
+        } else {
+            self.viewed.remove(&key);
+            if mechanical {
+                self.unticked.insert(path.clone());
+            }
+            if self.last_viewed.get(path) == Some(&file.content) {
+                self.last_viewed.remove(path);
+            }
+        }
     }
 
     /// The file notes that say something, trimmed, by path. A blank note
@@ -88,6 +123,8 @@ pub struct ReviewView {
     pub diff: Option<DiffView>,
     /// Show diffs side by side (else unified).
     pub split: bool,
+    /// Show files viewed before with only what changed since (else whole).
+    pub since_viewed: bool,
     /// Lines picked in the open file's diff, to comment on.
     pub pick: Option<Pick>,
     /// The comment being edited, if any.
@@ -141,8 +178,30 @@ impl Project {
     }
 
     pub fn is_viewed(&self, file: &ReviewFile) -> bool {
-        self.review_state()
-            .is_some_and(|s| s.viewed.contains(&file.viewed_key()))
+        let state = self.review_state();
+        state.is_some_and(|s| s.viewed.contains(&file.viewed_key()))
+            || (self.mechanical(file).is_some()
+                && !state.is_some_and(|s| s.unticked.contains(&file.change.path)))
+    }
+
+    /// Why nobody needs to read `file`, if Graft ticks such files off.
+    pub fn mechanical(&self, file: &ReviewFile) -> Option<Mechanical> {
+        if !self.settings.tick_mechanical {
+            return None;
+        }
+        let review = self.review.as_ref()?.review()?;
+        review.mechanical.get(&file.viewed_key()).copied()
+    }
+
+    /// The version of `file` viewed last, if it changed since and git still
+    /// has that version.
+    pub fn changed_since_viewed(&self, file: &ReviewFile) -> Option<Oid> {
+        let last = self.review_state()?.last_viewed.get(&file.change.path)?;
+        let review = self.review.as_ref()?.review()?;
+        let changed = !file.content.is_empty() && !self.is_viewed(file);
+        (changed && review.viewed_versions.contains(last))
+            .then(|| Oid::from_hex(last.as_bytes()).ok())
+            .flatten()
     }
 
     /// (Re)load the review of the selected worktree.
@@ -154,12 +213,14 @@ impl Project {
             .is_some_and(|r| same_path(&r.worktree, &worktree));
         if !same {
             let split = self.review.as_ref().is_none_or(|r| r.split);
+            let since_viewed = self.review.as_ref().is_none_or(|r| r.since_viewed);
             self.review = Some(ReviewView {
                 worktree,
                 data: None,
                 selected: None,
                 diff: None,
                 split,
+                since_viewed,
                 pick: None,
                 editing: None,
                 draft: String::new(),
@@ -180,6 +241,10 @@ impl Project {
             .zip(self.snapshot.as_ref())
             .map(|(base, snap)| snap.rev(base));
         let git = self.wt_git();
+        let seen: Vec<String> = self
+            .review_state()
+            .map(|s| s.last_viewed.values().cloned().collect())
+            .unwrap_or_default();
         self.jobs.spawn(
             move || {
                 let (Some(base), Some(rev)) = (base, rev) else {
@@ -188,7 +253,10 @@ impl Project {
                          branch above."
                     );
                 };
-                review::load(&git, &base, &rev)
+                let mut review = review::load(&git, &base, &rev)?;
+                review.viewed_versions = review::stored(&git, &seen)?;
+                review.mechanical = mechanical::find(&git, &review)?;
+                Ok(review)
             },
             move |p, result| p.on_review(ticket, readable(result)),
         );
@@ -232,10 +300,17 @@ impl Project {
     }
 
     pub(super) fn open_review_file(&mut self, path: String, reload: bool) {
+        let since = self
+            .review
+            .as_ref()
+            .filter(|v| v.since_viewed)
+            .and_then(|v| self.changed_since_viewed(v.file(&path)?));
         let Some(view) = &mut self.review else { return };
         let Some(review) = view.review() else { return };
         let Some(file) = view.file(&path) else { return };
-        let source = if file.untracked {
+        let source = if let Some(viewed) = since {
+            Source::Viewed(viewed)
+        } else if file.untracked {
             Source::Untracked
         } else {
             Source::Base(review.merge_base)
@@ -260,7 +335,7 @@ impl Project {
     /// The lines of the review comments on the file `key` shows in the
     /// review of `worktree`, so they never hide in a gap.
     pub(super) fn comment_lines(&self, key: &FileKey, worktree: &Path) -> SideLines {
-        if !matches!(key.source, Source::Base(_)) {
+        if !matches!(key.source, Source::Base(_) | Source::Viewed(_)) {
             return Vec::new();
         }
         self.review_state_of(worktree)
@@ -268,7 +343,7 @@ impl Project {
                 state
                     .comments
                     .iter()
-                    .filter(|c| c.path == key.path)
+                    .filter(|c| c.path == key.path && c.numbered_in(&key.source))
                     .map(|c| (c.side, c.start..c.end + 1))
                     .collect()
             })
@@ -309,15 +384,35 @@ impl Project {
         let Some(file) = self.review.as_ref().and_then(|v| v.file(&path)).cloned() else {
             return;
         };
-        let key = file.viewed_key();
-        let state = self.review_state_mut();
-        let now_viewed = !state.viewed.remove(&key);
-        if now_viewed {
-            state.viewed.insert(key);
-            if self.review.as_ref().and_then(|v| v.selected.as_deref()) == Some(path.as_str()) {
-                self.open_next_unviewed(&path);
-            }
+        let now_viewed = !self.is_viewed(&file);
+        self.mark_viewed(std::slice::from_ref(&file), now_viewed);
+        let open = self.review.as_ref().and_then(|v| v.selected.as_deref());
+        if now_viewed && open == Some(path.as_str()) {
+            self.open_next_unviewed(&path);
         }
+    }
+
+    /// Remember `files` as viewed (or not), and keep the versions viewed to
+    /// compare later ones with.
+    fn mark_viewed(&mut self, files: &[ReviewFile], viewed: bool) {
+        let mechanical: Vec<bool> = files.iter().map(|f| self.mechanical(f).is_some()).collect();
+        let state = self.review_state_mut();
+        for (file, mechanical) in files.iter().zip(mechanical) {
+            state.mark(file, viewed, mechanical);
+        }
+        let paths: Vec<String> = files
+            .iter()
+            .filter(|f| viewed && !f.content.is_empty())
+            .map(|f| f.change.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let git = self.wt_git();
+        // If it fails (see the console), the file's next version just shows
+        // its whole change.
+        self.jobs
+            .spawn(move || review::store(&git, &paths), |_, _| {});
     }
 
     /// Mark (or unmark) the files at `paths` as viewed in the review of
@@ -334,13 +429,13 @@ impl Project {
         let paths: HashSet<&str> = paths.iter().map(String::as_str).collect();
         // Every entry at a path: one path can be listed twice (its deletion
         // is staged while the file is still there, untracked).
-        let keys: Vec<String> = review
+        let files: Vec<ReviewFile> = review
             .files
             .iter()
             .filter(|f| paths.contains(f.change.path.as_str()))
-            .map(ReviewFile::viewed_key)
+            .cloned()
             .collect();
-        if keys.is_empty() {
+        if files.is_empty() {
             return;
         }
         // Moves on only when the open file was not viewed before: else it
@@ -350,14 +445,7 @@ impl Project {
             .clone()
             .filter(|o| paths.contains(o.as_str()))
             .filter(|o| view.file(o).is_some_and(|f| !self.is_viewed(f)));
-        let state = self.review_state_mut();
-        for key in keys {
-            if viewed {
-                state.viewed.insert(key);
-            } else {
-                state.viewed.remove(&key);
-            }
-        }
+        self.mark_viewed(&files, viewed);
         if let Some(open) = open
             && viewed
         {
@@ -379,9 +467,8 @@ impl Project {
             .chain(&files[..at])
             .find(|f| !self.is_viewed(f))
             .map(|f| f.change.path.clone());
-        if let Some(next) = next {
-            self.open_review_file(next, false);
-        }
+        // None left: this one stays open, with its whole change.
+        self.open_review_file(next.unwrap_or_else(|| path.to_owned()), false);
     }
 
     pub(super) fn set_review_base(&mut self, base: String) {
@@ -392,6 +479,16 @@ impl Project {
     pub(super) fn toggle_review_split(&mut self) {
         if let Some(view) = &mut self.review {
             view.split = !view.split;
+        }
+    }
+
+    pub(super) fn toggle_since_viewed(&mut self) {
+        let Some(view) = &mut self.review else { return };
+        view.since_viewed = !view.since_viewed;
+        // Picked lines belong to the other diff.
+        view.pick = None;
+        if let Some(path) = view.selected.clone() {
+            self.open_review_file(path, false);
         }
     }
 
@@ -442,6 +539,11 @@ impl Project {
             let Some((side, start, end)) = comments::range(diff, &pick) else {
                 return;
             };
+            let viewed = view
+                .diff
+                .as_ref()
+                .filter(|_| side == Side::Old)
+                .and_then(|d| comments::viewed_version(&d.key.source));
             let Some(excerpt) = comments::excerpt(diff, side, start, end) else {
                 return;
             };
@@ -455,6 +557,7 @@ impl Project {
                 end,
                 excerpt,
                 text,
+                viewed,
             });
         }
         self.cancel_comment();
@@ -704,6 +807,112 @@ mod tests {
         assert_eq!(viewed(&project), ["z.txt"]);
     }
 
+    /// The added and removed lines the open review diff shows.
+    fn shown(p: &Project) -> Option<(usize, usize)> {
+        let diff = p.diff(DiffOwner::Review)?.diff.as_ref()?;
+        Some((diff.added(), diff.removed()))
+    }
+
+    /// A viewed file that changes again, uncommitted, shows only what is new;
+    /// the whole change is one click away; viewing it once more settles it.
+    #[test]
+    fn a_file_changed_again_shows_what_is_new() {
+        let (_dir, root) = feature_repo();
+        let lines = |last: &str| format!("1\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+        std::fs::write(root.join("new.txt"), lines("old")).unwrap();
+        let mut project = open(&root);
+        project.apply(Action::SetTab(Tab::Review));
+        wait(&mut project, "the review never loaded", review_loaded);
+        project.apply(Action::SelectReviewFile("new.txt".to_owned()));
+        set_viewed(&mut project, &["new.txt"], true);
+        assert_eq!(viewed(&project), ["new.txt"]);
+        // The version viewed is stored in the background.
+        let stored = git_ok(&root, "new.txt");
+        wait(&mut project, "the viewed version was never stored", |_| {
+            stored()
+        });
+
+        std::fs::write(root.join("new.txt"), lines("changed")).unwrap();
+        project.apply(Action::SelectReviewFile("new.txt".to_owned()));
+        project.load_review();
+        wait(&mut project, "only the new line should show", |p| {
+            shown(p) == Some((1, 1))
+        });
+        assert!(viewed(&project).is_empty());
+
+        project.apply(Action::ToggleSinceViewed);
+        wait(&mut project, "the whole file should show", |p| {
+            shown(p) == Some((9, 0))
+        });
+        project.apply(Action::ToggleSinceViewed);
+        wait(&mut project, "back to the new line", |p| {
+            shown(p) == Some((1, 1))
+        });
+
+        project.apply(Action::ToggleViewed("new.txt".to_owned()));
+        let file = project
+            .review
+            .as_ref()
+            .unwrap()
+            .file("new.txt")
+            .unwrap()
+            .clone();
+        assert_eq!(project.changed_since_viewed(&file), None);
+        // Unmarked: nothing viewed to compare with any more.
+        project.apply(Action::ToggleViewed("new.txt".to_owned()));
+        assert_eq!(project.changed_since_viewed(&file), None);
+    }
+
+    /// Mechanical files count as viewed by themselves; one the user unticks
+    /// stays open, also when it changes, until it is ticked again.
+    #[test]
+    fn mechanical_files_tick_themselves_off() {
+        let (_dir, root) = feature_repo();
+        commit_file(&root, "package-lock.json");
+        let mut project = open(&root);
+        project.apply(Action::SetTab(Tab::Review));
+        wait(&mut project, "the review never loaded", review_loaded);
+        assert_eq!(viewed(&project), ["package-lock.json"]);
+        project.apply(Action::ToggleViewed("package-lock.json".to_owned()));
+        assert!(viewed(&project).is_empty());
+
+        std::fs::write(root.join("package-lock.json"), "newer\n").unwrap();
+        let content = |p: &Project| {
+            let file = p.review.as_ref()?.file("package-lock.json")?;
+            Some(file.content.clone())
+        };
+        let before = content(&project);
+        project.load_review();
+        wait(&mut project, "the change never showed", |p| {
+            review_loaded(p) && content(p) != before
+        });
+        assert!(viewed(&project).is_empty());
+        project.apply(Action::ToggleViewed("package-lock.json".to_owned()));
+        assert_eq!(viewed(&project), ["package-lock.json"]);
+
+        // Switched off, only what the user ticked counts.
+        project.apply(Action::ToggleViewed("package-lock.json".to_owned()));
+        project.review_state_mut().unticked.clear();
+        assert_eq!(viewed(&project), ["package-lock.json"]);
+        project.settings.tick_mechanical = false;
+        assert!(viewed(&project).is_empty());
+    }
+
+    /// Whether git has the current content of `name`.
+    fn git_ok(root: &Path, name: &str) -> impl Fn() -> bool + use<> {
+        let root = root.to_path_buf();
+        let out = std::process::Command::new("git")
+            .args(["hash-object", name])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let id = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        move || {
+            let git = graft_core::Git::new(&root, Default::default());
+            review::stored(&git, std::slice::from_ref(&id)).is_ok_and(|ids| ids.contains(&id))
+        }
+    }
+
     /// A path listed twice (its deletion staged, the file still there,
     /// untracked) is marked in both entries, so its folder shows as viewed.
     #[test]
@@ -761,6 +970,7 @@ mod tests {
             end: 1,
             excerpt: "+a\n".into(),
             text: "why?".into(),
+            viewed: None,
         });
         assert!(!state.is_empty());
         let memory = super::super::RepoMemory {

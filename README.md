@@ -31,7 +31,9 @@ your main folder, and clean up afterwards with one click.
 
 ### Review before you merge
 - See what a worktree would bring into main, **uncommitted changes included**, side by side or unified.
-- Tick files off as **Viewed**. If a file changes after that, it comes back.
+- Tick files off as **Viewed**. If a file changes after that, it comes back with only what changed since.
+- **Lock files, generated files and whitespace-only changes tick themselves off**, each with its reason.
+  Untick one to read it.
 - **Comment on a line or a range** (click, Shift-click or drag), or on a whole file.
 - **Copy for agent** puts every comment on the clipboard as Markdown, with the file, the lines and
   the code they refer to. Paste it into your coding agent's chat.

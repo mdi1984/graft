@@ -63,6 +63,42 @@ fn branch_changes_since_fork_including_uncommitted() {
     assert!(review::load(&git, "nope", "refs/heads/nope").is_err());
 }
 
+/// A stored version is compared with the working tree, for a tracked and an
+/// untracked file, also with line endings git converts.
+#[test]
+fn a_stored_version_against_the_working_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &common::init(&tmp.path().join("r"));
+    sh(dir, &["config", "core.autocrlf", "true"]);
+    std::fs::write(dir.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+    sh(dir, &["add", "."]);
+    sh(dir, &["commit", "-q", "-m", "base"]);
+    sh(dir, &["switch", "-q", "-c", "feature"]);
+    std::fs::write(dir.join("a.txt"), "one\r\nTWO\r\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "x\r\ny\r\n").unwrap();
+    let git = common::git(dir);
+    let ids: Vec<String> = review::load(&git, "main", "refs/heads/main")
+        .unwrap()
+        .files
+        .iter()
+        .map(|f| f.content.clone())
+        .collect();
+    assert!(
+        review::stored(&git, &ids).unwrap().is_empty(),
+        "only hashed"
+    );
+    review::store(&git, &["a.txt".to_owned(), "b.txt".to_owned()]).unwrap();
+    assert_eq!(review::stored(&git, &ids).unwrap().len(), 2);
+
+    std::fs::write(dir.join("a.txt"), "one\r\nTWO\r\nthree\r\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "x\r\nY\r\n").unwrap();
+    for (path, id, added, removed) in [("a.txt", &ids[0], 1, 0), ("b.txt", &ids[1], 1, 1)] {
+        let source = Source::Viewed(graft_core::Oid::from_hex(id.as_bytes()).unwrap());
+        let d = diff::load(&git, &source, path, None).unwrap();
+        assert_eq!((d.added(), d.removed()), (added, removed), "{path}");
+    }
+}
+
 #[test]
 fn review_base_follows_the_remote_default_branch() {
     let tmp = tempfile::tempdir().unwrap();

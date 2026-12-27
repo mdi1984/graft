@@ -2,13 +2,14 @@
 //! base branch, including uncommitted and untracked files. That is what a pull
 //! request would show, plus the work that is not committed yet.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use anyhow::{Context, Result, bail};
 
 use crate::changes::{FileChange, between, count_lines, is_binary};
 use crate::cli::Git;
+use crate::mechanical::Mechanical;
 use crate::model::{Change, ORIGIN, Oid, RepoSnapshot, local_ref};
 use crate::paths::display;
 use crate::repo::in_progress;
@@ -41,6 +42,11 @@ pub struct Review {
     /// Commits on the branch since the merge-base.
     pub commits: usize,
     pub files: Vec<ReviewFile>,
+    /// The file versions viewed earlier that git still has, see [`stored`].
+    pub viewed_versions: HashSet<String>,
+    /// Files nobody needs to read, by [`ReviewFile::viewed_key`], see
+    /// [`crate::mechanical::find`].
+    pub mechanical: HashMap<String, Mechanical>,
 }
 
 impl Review {
@@ -170,7 +176,33 @@ pub fn load(git: &Git, base: &str, rev: &str) -> Result<Review> {
         head,
         commits,
         files,
+        viewed_versions: HashSet::new(),
+        mechanical: HashMap::new(),
     })
+}
+
+/// Store the current content of the files at `paths` in git's object
+/// database, uncommitted work too, so a later version can be compared with
+/// it. Nothing refers to it: git drops it again after some weeks.
+pub fn store(git: &Git, paths: &[String]) -> Result<()> {
+    let input: String = paths.iter().map(|p| format!("{p}\n")).collect();
+    git.run_input(["hash-object", "-w", "--stdin-paths"], input.as_bytes())?;
+    Ok(())
+}
+
+/// Which of the file versions `ids` git (still) has.
+pub fn stored(git: &Git, ids: &[String]) -> Result<HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let out = git.run_input(["cat-file", "--batch-check"], input.as_bytes())?;
+    Ok(out
+        .stdout_str()
+        .lines()
+        .filter_map(|line| line.split_once(" blob "))
+        .map(|(id, _)| id.to_owned())
+        .collect())
 }
 
 /// Merge the reviewed `branch` into `into`, if `into` is still checked out

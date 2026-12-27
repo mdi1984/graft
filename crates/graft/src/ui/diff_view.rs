@@ -781,7 +781,7 @@ fn header(ui: &mut Ui, view: &DiffView, can: &Can, settings: &Settings, actions:
                     Source::Unstaged => "Unstaged",
                     Source::Untracked => "Untracked",
                     Source::Commit(_) => "Commit",
-                    Source::Base(_) => "Review",
+                    Source::Base(_) | Source::Viewed(_) => "Review",
                 };
                 // The buttons first, from the right; the path gets the rest.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

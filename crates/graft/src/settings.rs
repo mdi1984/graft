@@ -30,6 +30,9 @@ pub struct Settings {
     pub ignore_whitespace: bool,
     /// Review lists the files under their folders instead of flat.
     pub review_folders: bool,
+    /// Review ticks off lock files, generated files and changes that only
+    /// touch whitespace by itself.
+    pub tick_mechanical: bool,
     /// Keyboard shortcuts; only the ones changed from the defaults are saved.
     pub keys: Keymap,
     /// Font for everything but code; the built-in Inter by default.
@@ -62,6 +65,7 @@ impl Default for Settings {
             whole_file: false,
             ignore_whitespace: false,
             review_folders: false,
+            tick_mechanical: true,
             keys: Keymap::default(),
             ui_font: FontChoice::default(),
             code_font: FontChoice::default(),

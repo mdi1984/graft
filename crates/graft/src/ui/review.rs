@@ -101,7 +101,9 @@ pub fn show(ui: &mut Ui, project: &mut Project, actions: &mut Actions) {
     let file = file.clone();
     // Side by side only helps when there is an old and a new version; then
     // it can be toggled.
-    let both_sides = !matches!(file.change.change, Change::Added | Change::Deleted);
+    let since = project.changed_since_viewed(&file).is_some()
+        && project.review.as_ref().is_some_and(|v| v.since_viewed);
+    let both_sides = since || !matches!(file.change.change, Change::Added | Change::Deleted);
     let split = both_sides.then(|| project.review.as_ref().is_none_or(|v| v.split));
     file_header(ui, project, wt, &file, split, actions);
     let path = file.change.path.as_str();
@@ -109,10 +111,16 @@ pub fn show(ui: &mut Ui, project: &mut Project, actions: &mut Actions) {
         .diff(DiffOwner::Review)
         .and_then(|d| d.diff.as_ref());
     // Copies: the comment panel below may change the comments.
+    let source = project.diff(DiffOwner::Review).map(|d| &d.key.source);
     let (placed, outdated): (Vec<_>, Vec<LineComment>) = match (diff, project.review_state()) {
         (Some(diff), Some(state)) => {
-            let (placed, outdated) =
-                comments::place(diff, state.comments.iter().filter(|c| c.path == path));
+            let here = state.comments.iter().filter(|c| c.path == path);
+            let (here, elsewhere): (Vec<_>, Vec<_>) =
+                here.partition(|c| source.is_some_and(|s| c.numbered_in(s)));
+            let (placed, mut outdated) = comments::place(diff, here);
+            // Comments on lines the base had show again with the whole
+            // change; those on lines of a version viewed earlier don't.
+            outdated.extend(elsewhere.into_iter().filter(|c| c.viewed.is_some()));
             (
                 placed.into_iter().map(|(at, c)| (at, c.clone())).collect(),
                 outdated.into_iter().cloned().collect(),
@@ -411,29 +419,62 @@ fn file_list(ui: &mut Ui, project: &Project, review: &Review, actions: &mut Acti
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
+            let (mechanical, files): (Vec<&ReviewFile>, Vec<&ReviewFile>) = review
+                .files
+                .iter()
+                .partition(|f| project.mechanical(f).is_some());
             if folders {
-                file_tree(ui, project, review, selected, actions);
+                file_tree(ui, project, &files, selected, actions);
             } else {
-                for file in &review.files {
+                for file in files {
                     review_file_row(ui, project, file, selected, None, actions);
                 }
             }
+            mechanical_files(ui, project, &mechanical, selected, actions);
         });
+}
+
+/// The files Graft ticked off, below the others in both views.
+fn mechanical_files(
+    ui: &mut Ui,
+    project: &Project,
+    files: &[&ReviewFile],
+    selected: Option<&str>,
+    actions: &mut Actions,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let viewed = files.iter().filter(|f| project.is_viewed(f)).count();
+    ui.add_space(8.0);
+    let (open, _) = folder_row(
+        ui,
+        Id::unique(("review-mechanical", &project.root)),
+        "Ticked off by Graft",
+        theme::body(),
+        &format!("{viewed}/{}", files.len()),
+        FILE_INSET,
+        files
+            .iter()
+            .any(|f| selected == Some(f.change.path.as_str())),
+        false,
+    );
+    if open {
+        for file in files {
+            review_file_row(ui, project, file, selected, None, actions);
+        }
+    }
 }
 
 /// The files under their folders; a folded folder hides what is inside.
 fn file_tree(
     ui: &mut Ui,
     project: &Project,
-    review: &Review,
+    files: &[&ReviewFile],
     selected: Option<&str>,
     actions: &mut Actions,
 ) {
-    let paths: Vec<&str> = review
-        .files
-        .iter()
-        .map(|f| f.change.path.as_str())
-        .collect();
+    let paths: Vec<&str> = files.iter().map(|f| f.change.path.as_str()).collect();
     let mut folded: Option<usize> = None;
     for row in file_tree::rows(&paths) {
         if folded.is_some_and(|depth| row.depth() > depth) {
@@ -445,12 +486,12 @@ fn file_tree(
                 path,
                 name,
                 depth,
-                files,
+                files: range,
             } => {
-                let inside = &review.files[files.clone()];
+                let inside = &files[range.clone()];
                 let viewed = inside.iter().filter(|f| project.is_viewed(f)).count();
                 let all = viewed == inside.len();
-                let marked = selected.is_some_and(|s| paths[files].contains(&s));
+                let marked = selected.is_some_and(|s| paths[range].contains(&s));
                 let (open, rect) = folder_row(
                     ui,
                     Id::unique(("review-folder", &project.root, path)),
@@ -492,7 +533,7 @@ fn file_tree(
                 }
             }
             Row::File { index, depth } => {
-                let file = &review.files[index];
+                let file = files[index];
                 review_file_row(ui, project, file, selected, Some(depth), actions);
             }
         }
@@ -510,7 +551,11 @@ fn review_file_row(
 ) {
     let path = &file.change.path;
     let viewed = project.is_viewed(file);
-    let note = if file.untracked {
+    let note = if project.changed_since_viewed(file).is_some() {
+        Some("changed again")
+    } else if let Some(mechanical) = project.mechanical(file) {
+        Some(mechanical.label())
+    } else if file.untracked {
         Some("untracked")
     } else if file.uncommitted {
         Some("uncommitted")
@@ -618,6 +663,27 @@ fn file_header(
                         let toggle = if split { "Unified" } else { "Side by side" };
                         if button(ui, toggle, ButtonKind::Secondary, true).clicked() {
                             actions.push(Action::ToggleReviewSplit);
+                        }
+                    }
+                    if project.changed_since_viewed(file).is_some() {
+                        let since = project.review.as_ref().is_some_and(|v| v.since_viewed);
+                        let (label, tip) = if since {
+                            (
+                                "All changes",
+                                "You see what changed since you viewed this file. Show \
+                                 everything the branch changes in it",
+                            )
+                        } else {
+                            (
+                                "New changes",
+                                "Show only what changed since you viewed this file",
+                            )
+                        };
+                        if button(ui, label, ButtonKind::Secondary, true)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            actions.push(Action::ToggleSinceViewed);
                         }
                     }
                     if let Some(view) = project.diff(DiffOwner::Review) {
@@ -929,8 +995,11 @@ mod tests {
             head,
             commits: 1,
             files: vec![file("dir/b.txt"), file("dir/c.txt")],
+            viewed_versions: Default::default(),
+            mechanical: Default::default(),
         };
 
+        let files: Vec<&ReviewFile> = review.files.iter().collect();
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx, &crate::fonts::Loaded::default());
         theme::apply(&ctx, egui::ThemePreference::Dark);
@@ -945,7 +1014,7 @@ mod tests {
             let mut origin = pos2(0.0, 0.0);
             let output = ctx.run_ui(input, |ui| {
                 origin = ui.max_rect().min;
-                file_tree(ui, &project, &review, None, &mut actions);
+                file_tree(ui, &project, &files, None, &mut actions);
             });
             output.drop_without_applying_deltas();
             (actions.project, origin)
@@ -1008,6 +1077,8 @@ mod tests {
             head: wt.head.unwrap(),
             commits: 12,
             files: Vec::new(),
+            viewed_versions: Default::default(),
+            mechanical: Default::default(),
         };
 
         let ctx = egui::Context::default();

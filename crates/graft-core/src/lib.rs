@@ -15,6 +15,7 @@ pub mod file_log;
 pub mod history;
 pub mod identity;
 mod jobs;
+pub mod mechanical;
 mod model;
 pub mod ops;
 pub mod paths;

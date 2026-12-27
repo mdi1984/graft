@@ -78,6 +78,7 @@ impl Page {
                 draft.whole_file = d.whole_file;
                 draft.ignore_whitespace = d.ignore_whitespace;
                 draft.review_folders = d.review_folders;
+                draft.tick_mechanical = d.tick_mechanical;
             }
             Page::Remote => {
                 draft.auto_fetch_minutes = d.auto_fetch_minutes;
@@ -828,6 +829,13 @@ fn review_section(ui: &mut Ui, form: &mut SettingsForm, _: &mut View) {
         ui,
         "Review lists the files under their folders instead of one flat list. The link \
          above Review's file list switches it too.",
+    );
+    ui.checkbox(&mut form.draft.tick_mechanical, "Tick off mechanical files");
+    hint(
+        ui,
+        "Lock files, generated files and changes that only touch whitespace count as viewed \
+         by themselves. Review lists them in a group of their own, each with its reason; \
+         untick one to read it.",
     );
 }
 

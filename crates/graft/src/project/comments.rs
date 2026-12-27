@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use graft_core::diff::{FileDiff, Kind, Line};
+use graft_core::diff::{FileDiff, Kind, Line, Source};
 use serde::{Deserialize, Serialize};
 
 /// Which version of the file line numbers refer to.
@@ -26,12 +26,30 @@ pub struct LineComment {
     /// context, and tells when the code has changed since (outdated).
     pub excerpt: String,
     pub text: String,
+    /// For removed lines picked in a diff since the last view: the version
+    /// viewed then, which their numbers refer to. `None`: the base version.
+    #[serde(default)]
+    pub viewed: Option<String>,
 }
 
 impl LineComment {
+    /// Whether its line numbers mean something in a review diff of `source`:
+    /// the worktree's do in each, removed lines only where they were picked.
+    pub fn numbered_in(&self, source: &Source) -> bool {
+        self.side == Side::New || self.viewed == viewed_version(source)
+    }
+
     /// "Line 12", "Lines 12–18"; removed lines name the old numbering.
     pub fn lines_label(&self) -> String {
         lines_label(self.side, self.start, self.end)
+    }
+}
+
+/// The old side of a review diff, if it is a version viewed earlier.
+pub fn viewed_version(source: &Source) -> Option<String> {
+    match source {
+        Source::Viewed(id) => Some(id.to_string()),
+        _ => None,
     }
 }
 
@@ -157,6 +175,22 @@ pub fn excerpt(diff: &FileDiff, side: Side, start: u32, end: u32) -> Option<Stri
     Some(out)
 }
 
+/// Whether two excerpts show the same lines. On the worktree side only the
+/// lines still there count: which ones are new, and what they replaced,
+/// depends on the version the diff compares with.
+fn same_lines(side: Side, a: &str, b: &str) -> bool {
+    fn there(excerpt: &str) -> impl Iterator<Item = &str> {
+        excerpt
+            .lines()
+            .filter(|l| !l.starts_with('-'))
+            .map(|l| l.get(1..).unwrap_or_default())
+    }
+    match side {
+        Side::Old => a == b,
+        Side::New => there(a).eq(there(b)),
+    }
+}
+
 /// A comment and the (hunk, line) it ends on.
 pub type Placed<'a> = ((usize, usize), &'a LineComment);
 
@@ -171,7 +205,9 @@ pub fn place<'a>(
     for c in comments {
         let current = excerpt(diff, c.side, c.start, c.end);
         match locate(diff, c.side, c.end) {
-            Some(at) if current.as_deref() == Some(c.excerpt.as_str()) => placed.push((at, c)),
+            Some(at) if current.is_some_and(|now| same_lines(c.side, &now, &c.excerpt)) => {
+                placed.push((at, c))
+            }
             _ => outdated.push(c),
         }
     }
@@ -312,6 +348,7 @@ mod tests {
             end: 3,
             excerpt: excerpt(&d, Side::New, 2, 3).unwrap(),
             text: "why?".into(),
+            viewed: None,
         };
         let (placed, outdated) = place(&d, [&c]);
         assert_eq!(placed[0].0, (0, 4));
@@ -319,6 +356,51 @@ mod tests {
         c.excerpt = "+other\n".into();
         let (placed, outdated) = place(&d, [&c]);
         assert!(placed.is_empty() && outdated.len() == 1);
+    }
+
+    /// The same lines show in the whole change and in the diff since the
+    /// last view, with other markers and other replaced lines: a comment on
+    /// them belongs to both.
+    #[test]
+    fn a_comment_shows_in_both_review_diffs() {
+        let since = diff();
+        let mut whole = diff();
+        whole.hunks[0].lines = vec![
+            line(Kind::Added, None, Some(1), "a"),
+            line(Kind::Added, None, Some(2), "B"),
+            line(Kind::Added, None, Some(3), "C"),
+        ];
+        let c = LineComment {
+            id: 1,
+            path: "f.rs".into(),
+            side: Side::New,
+            start: 1,
+            end: 3,
+            excerpt: excerpt(&since, Side::New, 1, 3).unwrap(),
+            text: "why?".into(),
+            viewed: None,
+        };
+        assert_eq!(place(&whole, [&c]).0.len(), 1);
+        assert_eq!(place(&since, [&c]).0.len(), 1);
+    }
+
+    /// Removed lines are numbered in one version only.
+    #[test]
+    fn removed_lines_belong_to_the_diff_they_were_picked_in() {
+        let id = graft_core::Oid::from_hex(&[b'a'; 40]).unwrap();
+        let mut c = LineComment {
+            id: 1,
+            path: "f.rs".into(),
+            side: Side::Old,
+            start: 2,
+            end: 2,
+            excerpt: "-b\n".into(),
+            text: "why?".into(),
+            viewed: None,
+        };
+        assert!(c.numbered_in(&Source::Base(id)) && !c.numbered_in(&Source::Viewed(id)));
+        c.viewed = Some(id.to_string());
+        assert!(!c.numbered_in(&Source::Base(id)) && c.numbered_in(&Source::Viewed(id)));
     }
 
     /// A comment on a line that only showed because its gap was opened up
@@ -338,6 +420,7 @@ mod tests {
             end: 11,
             excerpt: excerpt(&whole, Side::New, 10, 11).unwrap(),
             text: "why?".into(),
+            viewed: None,
         };
         let kept = |_old: u32, new: u32| (10..12).contains(&new);
         let mut fresh = graft_core::diff::parse(text);
@@ -361,6 +444,7 @@ mod tests {
             end: 3,
             excerpt: "+```x\n".into(),
             text: " Rename this. ".into(),
+            viewed: None,
         };
         let state = crate::project::ReviewState {
             notes: BTreeMap::from([

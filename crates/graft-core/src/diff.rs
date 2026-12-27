@@ -25,6 +25,9 @@ pub enum Source {
     Commit(Oid),
     /// A commit (a review's merge-base) → working tree.
     Base(Oid),
+    /// A stored version of the file (the one last viewed in a review, by
+    /// its blob) → working tree.
+    Viewed(Oid),
 }
 
 /// Whether a diff shows changes that only touch whitespace.
@@ -229,7 +232,8 @@ fn load_lines(
             args.push(parent(git, id)?.map_or_else(|| EMPTY_TREE.to_owned(), |p| p.to_string()));
             args.push(id.to_string());
         }
-        Source::Base(id) => args.push(id.to_string()),
+        // For `Viewed`, git compares the blob with the one file named below.
+        Source::Base(id) | Source::Viewed(id) => args.push(id.to_string()),
     }
     if old_path.is_some() {
         args.push("-M".into());
@@ -288,6 +292,7 @@ fn old_version(
             None => return Ok(None),
         },
         Source::Base(id) => format!("{id}:{path}"),
+        Source::Viewed(id) => id.to_string(),
     };
     let out = git.run_expecting(["cat-file", "blob", &rev], None, |_| true)?;
     Ok(out.success().then_some(out.stdout))
